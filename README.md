@@ -10,9 +10,9 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![Shizuku](https://img.shields.io/badge/Powered%20by-Shizuku%20%2F%20Sui-009688?style=for-the-badge)](https://shizuku.rikka.app/)
-[![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
+[![GitHub Release](https://img.shields.io/github/v/release/Nyno3D/PlayMask?style=for-the-badge&color=blue)](https://github.com/Nyno3D/PlayMask/releases)
 
-[Features](#-features) • [Screenshots](#-screenshots) • [Requirements](#-requirements) • [How It Works](#-how-it-works) • [Credits](#-credits)
+[Features](#-features) • [Requirements](#-requirements) • [How It Works](#-how-it-works) • [Installation](#-installation) • [Credits](#-credits)
 
 </div>
 
@@ -38,28 +38,10 @@ Many Android apps and games check their installation source (`getInstallSourceIn
     - **Bypass Low Target SDK (`--bypass-low-target-sdk-block`)** — Install legacy APKs blocked on Android 14+.
     - **Grant Runtime Permissions (`-g`)** — Automatically grant requested permissions upon installation.
 - ⚡ **"Open With" & Share Integration** — Tap any `.apk`, `.xapk`, or `.apkm` directly from your file manager or browser, with an optional toggle to skip the preview sheet for instant installs.
+- 🔄 **Built-in OTA Updater** — Checks GitHub Releases automatically on startup (or manually from the Info dialog) and installs new updates directly via Shizuku/Sui.
 - 🕒 **Recent Installation History** — Keeps track of your latest installed packages with quick **Open** and **Uninstall** shortcuts.
 - 🎨 **Material You & AMOLED Pure Black** — Dynamic wallpaper theming paired with an optional `#000000` pure black dark mode.
-- 🌍 **Multilingual** — Full support for **English (`en-US`)** and **Italian (`it-IT`)**, including Android 13+ per-app language preferences.
-
----
-
-## 📸 Screenshots
-
-<div align="center">
-<table>
-  <tr>
-    <td align="center"><b>Main Dashboard</b></td>
-    <td align="center"><b>Package Preview</b></td>
-    <td align="center"><b>AMOLED Black & History</b></td>
-  </tr>
-  <tr>
-    <td><img src="screenshots/home.png" width="250" alt="Home Screen" /></td>
-    <td><img src="screenshots/preview.png" width="250" alt="Package Preview" /></td>
-    <td><img src="screenshots/amoled.png" width="250" alt="AMOLED Mode" /></td>
-  </tr>
-</table>
-</div>
+- 🌍 **Multilingual (6 Languages)** — Full support with an in-app language switcher for **English (`en-US`)**, **Italian (`it-IT`)**, **Spanish (`es-ES`)**, **French (`fr-FR`)**, **German (`de-DE`)**, and **Portuguese (`pt-BR`)**.
 
 ---
 
@@ -88,7 +70,7 @@ Because `com.android.vending` is passed at session creation time (`-i`), Android
 
 ## 📥 Installation
 
-1. Download the latest `PlayMask-vX.X-release.apk` from the [**Releases**](https://github.com/YOUR_USERNAME/PlayMask/releases) page.
+1. Download the latest `app-release.apk` from the [**Releases**](https://github.com/Nyno3D/PlayMask/releases) page.
 2. Install the APK on your device.
 3. Open **PlayMask** and grant **Shizuku / Sui** permission when prompted.
 
@@ -100,7 +82,7 @@ Because `com.android.vending` is passed at session creation time (`-i`), Android
 
 Created with ❤️ by **Nyno**
 
-[![GitHub](https://img.shields.io/badge/GitHub-Nyno-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/nyno)
-[![Instagram](https://img.shields.io/badge/Instagram-@nyno-E4405F?style=for-the-badge&logo=instagram&logoColor=white)](https://instagram.com/nyno)
+[![GitHub](https://img.shields.io/badge/GitHub-Nyno3D-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Nyno3D)
+[![Instagram](https://img.shields.io/badge/Instagram-@nyno__3d-E4405F?style=for-the-badge&logo=instagram&logoColor=white)](https://instagram.com/nyno_3d)
 
 </div>
