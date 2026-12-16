@@ -1,0 +1,1624 @@
+package com.nyno.playmask
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.Drawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import android.text.format.Formatter
+import android.widget.ImageView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.IntentCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import rikka.shizuku.Shizuku
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.zip.ZipFile
+
+private const val GITHUB_URL = "https://github.com/Nyno3D"
+private const val INSTAGRAM_URL = "https://instagram.com/nyno_3d"
+
+private const val PREFS_NAME = "playmask_prefs"
+private const val KEY_ALLOW_DOWNGRADE = "allow_downgrade"
+private const val KEY_BYPASS_LOW_SDK = "bypass_low_sdk"
+private const val KEY_GRANT_PERMS = "grant_perms"
+private const val KEY_AUTO_OPEN_WITH = "auto_open_with"
+private const val KEY_AMOLED_BLACK = "amoled_black"
+private const val KEY_HISTORY = "install_history"
+
+data class IncomingFile(val uri: Uri, val name: String)
+
+data class AppPreferences(
+    val allowDowngrade: Boolean = false,
+    val bypassLowTargetSdk: Boolean = false,
+    val grantAllPermissions: Boolean = false,
+    val autoInstallOnOpenWith: Boolean = false,
+    val amoledBlack: Boolean = false
+)
+
+enum class InstallRelation {
+    NEW_INSTALL, UPDATE, DOWNGRADE, REINSTALL
+}
+
+data class StagedPackage(
+    val stagingDir: File,
+    val apkFiles: List<File>,
+    val obbFiles: List<File>,
+    val appLabel: String,
+    val packageName: String,
+    val versionName: String,
+    val versionCode: Long,
+    val installedVersionName: String?,
+    val installedVersionCode: Long?,
+    val relation: InstallRelation,
+    val totalBytes: Long,
+    val appIcon: ImageBitmap?
+)
+
+data class InstallOutcome(
+    val packageName: String?,
+    val appLabel: String,
+    val versionName: String,
+    val verifiedInstaller: String?
+)
+
+data class HistoryEntry(
+    val packageName: String,
+    val appName: String,
+    val versionName: String,
+    val timestamp: Long,
+    val installer: String?
+)
+
+class MainActivity : ComponentActivity() {
+
+    private val SHIZUKU_REQ_CODE = 1001
+    private var installService: IInstallService? = null
+
+    private val shizukuReadyState = mutableStateOf(false)
+    private val shizukuRunningState = mutableStateOf(false)
+    private val incomingFileState = mutableStateOf<IncomingFile?>(null)
+    private val startupErrorState = mutableStateOf<String?>(null)
+
+    private val userServiceArgs by lazy {
+        Shizuku.UserServiceArgs(ComponentName(packageName, InstallUserService::class.java.name))
+            .daemon(false)
+            .processNameSuffix("installer_service")
+            .debuggable(false)
+            .version(3)
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            if (binder != null && binder.pingBinder()) {
+                installService = IInstallService.Stub.asInterface(binder)
+                shizukuReadyState.value = true
+                startupErrorState.value = null
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            installService = null
+            shizukuReadyState.value = false
+        }
+    }
+
+    private val permissionListener = Shizuku.OnRequestPermissionResultListener { reqCode, grantResult ->
+        if (reqCode == SHIZUKU_REQ_CODE && grantResult == PackageManager.PERMISSION_GRANTED) {
+            bindShizukuService()
+        }
+    }
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        refreshShizukuState()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        shizukuRunningState.value = false
+        shizukuReadyState.value = false
+        installService = null
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        try {
+            handleIncomingIntent(intent)
+        } catch (e: Throwable) {
+            startupErrorState.value = getString(R.string.err_open_file, e.message ?: "")
+        }
+
+        try {
+            Shizuku.addRequestPermissionResultListener(permissionListener)
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+            refreshShizukuState()
+        } catch (e: Throwable) {
+            startupErrorState.value = "Shizuku (${e.javaClass.simpleName}): ${e.message}"
+        }
+
+        setContent {
+            val prefs = remember { loadPreferences() }
+            var currentPrefs by remember { mutableStateOf(prefs) }
+
+            MaterialYouTheme(amoledBlack = currentPrefs.amoledBlack) {
+                PlayMaskScreen(
+                    shizukuRunning = shizukuRunningState.value,
+                    shizukuReady = shizukuReadyState.value,
+                    incomingFile = incomingFileState.value,
+                    startupError = startupErrorState.value,
+                    prefs = currentPrefs,
+                    onUpdatePrefs = { updated ->
+                        currentPrefs = updated
+                        savePreferences(updated)
+                    },
+                    onConsumeIncomingFile = { incomingFileState.value = null },
+                    onRequestShizuku = { requestShizukuPermission() },
+                    onPreparePackage = { uri, onStatus -> preparePackage(uri, onStatus) },
+                    onCommitStaged = { staged, activePrefs, onProgress ->
+                        installStagedPackage(staged, activePrefs, onProgress)
+                    },
+                    onLaunchApp = { pkg ->
+                        try {
+                            packageManager.getLaunchIntentForPackage(pkg)?.let { startActivity(it) }
+                        } catch (e: Throwable) {
+                            startupErrorState.value = getString(R.string.err_launch_app, pkg, e.message ?: "")
+                        }
+                    },
+                    onUninstallApp = { pkg ->
+                        try {
+                            val delIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg"))
+                            startActivity(delIntent)
+                        } catch (_: Throwable) {}
+                    }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        try {
+            handleIncomingIntent(intent)
+        } catch (e: Throwable) {
+            startupErrorState.value = getString(R.string.err_new_intent, e.message ?: "")
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            Shizuku.removeRequestPermissionResultListener(permissionListener)
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+            if (shizukuReadyState.value) {
+                Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
+            }
+        } catch (_: Throwable) {}
+        super.onDestroy()
+    }
+
+    private fun loadPreferences(): AppPreferences {
+        val sp = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return AppPreferences(
+            allowDowngrade = sp.getBoolean(KEY_ALLOW_DOWNGRADE, false),
+            bypassLowTargetSdk = sp.getBoolean(KEY_BYPASS_LOW_SDK, false),
+            grantAllPermissions = sp.getBoolean(KEY_GRANT_PERMS, false),
+            autoInstallOnOpenWith = sp.getBoolean(KEY_AUTO_OPEN_WITH, false),
+            amoledBlack = sp.getBoolean(KEY_AMOLED_BLACK, false)
+        )
+    }
+
+    private fun savePreferences(prefs: AppPreferences) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_ALLOW_DOWNGRADE, prefs.allowDowngrade)
+            .putBoolean(KEY_BYPASS_LOW_SDK, prefs.bypassLowTargetSdk)
+            .putBoolean(KEY_GRANT_PERMS, prefs.grantAllPermissions)
+            .putBoolean(KEY_AUTO_OPEN_WITH, prefs.autoInstallOnOpenWith)
+            .putBoolean(KEY_AMOLED_BLACK, prefs.amoledBlack)
+            .apply()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+            else -> null
+        }
+        if (uri != null) {
+            incomingFileState.value = IncomingFile(uri, getFileName(uri))
+        }
+    }
+
+    private fun refreshShizukuState() {
+        try {
+            val alive = Shizuku.pingBinder()
+            shizukuRunningState.value = alive
+            if (alive) {
+                if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                    bindShizukuService()
+                } else {
+                    Shizuku.requestPermission(SHIZUKU_REQ_CODE)
+                }
+            }
+        } catch (e: Throwable) {
+            startupErrorState.value = getString(R.string.err_check_shizuku, e.message ?: "")
+        }
+    }
+
+    private fun requestShizukuPermission() {
+        try {
+            if (Shizuku.pingBinder()) {
+                if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                    bindShizukuService()
+                } else {
+                    Shizuku.requestPermission(SHIZUKU_REQ_CODE)
+                }
+            }
+        } catch (e: Throwable) {
+            startupErrorState.value = getString(R.string.err_perm_shizuku, e.message ?: "")
+        }
+    }
+
+    private fun bindShizukuService() {
+        try {
+            if (installService == null) {
+                Shizuku.bindUserService(userServiceArgs, serviceConnection)
+            }
+        } catch (e: Throwable) {
+            startupErrorState.value = getString(R.string.err_bind_service, e.message ?: "")
+        }
+    }
+
+    private suspend fun preparePackage(
+        uri: Uri,
+        onStatus: (String) -> Unit
+    ): Result<StagedPackage> = withContext(Dispatchers.IO) {
+        val tempDir = File(cacheDir, "playmask_${System.currentTimeMillis()}")
+        try {
+            val fileName = getFileName(uri)
+            tempDir.mkdirs()
+
+            val apkFiles: List<File>
+            val obbFiles: List<File>
+
+            if (fileName.lowercase().endsWith(".apk")) {
+                onStatus(getString(R.string.prog_preparing, fileName))
+                val outApk = File(tempDir, "base.apk")
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(outApk).use { output -> input.copyTo(output) }
+                } ?: throw IllegalStateException(getString(R.string.err_read_file))
+                validateApkFile(outApk)
+                apkFiles = listOf(outApk)
+                obbFiles = emptyList()
+            } else {
+                onStatus(getString(R.string.prog_extracting, fileName))
+                val extracted = extractArchiveContents(uri, tempDir)
+                apkFiles = extracted.first
+                obbFiles = extracted.second
+            }
+
+            if (apkFiles.isEmpty()) {
+                throw IllegalStateException(getString(R.string.err_no_valid_apk))
+            }
+
+            onStatus(getString(R.string.prog_inspecting, fileName))
+            val baseApk = apkFiles.firstOrNull {
+                !it.name.startsWith("split_") && !it.name.startsWith("config.")
+            } ?: apkFiles.first()
+
+            @Suppress("DEPRECATION")
+            val archiveInfo = packageManager.getPackageArchiveInfo(baseApk.absolutePath, 0)
+            val pkgName = archiveInfo?.packageName ?: fileName.substringBeforeLast('.')
+            val archiveVersionName = archiveInfo?.versionName ?: "1.0"
+            val archiveVersionCode = if (archiveInfo != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archiveInfo.longVersionCode
+                else @Suppress("DEPRECATION") archiveInfo.versionCode.toLong()
+            } else 0L
+
+            var appLabel = pkgName
+            var appIcon: ImageBitmap? = null
+            archiveInfo?.applicationInfo?.let { appInfo ->
+                appInfo.sourceDir = baseApk.absolutePath
+                appInfo.publicSourceDir = baseApk.absolutePath
+                appLabel = appInfo.loadLabel(packageManager)?.toString()?.takeIf { it.isNotBlank() } ?: pkgName
+                appIcon = runCatching { drawableToImageBitmap(appInfo.loadIcon(packageManager)) }.getOrNull()
+            }
+
+            val installedInfo = runCatching {
+                packageManager.getPackageInfo(pkgName, 0)
+            }.getOrNull()
+
+            val installedVersionName = installedInfo?.versionName
+            val installedVersionCode = installedInfo?.let {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) it.longVersionCode
+                else @Suppress("DEPRECATION") it.versionCode.toLong()
+            }
+
+            val relation = when {
+                installedVersionCode == null -> InstallRelation.NEW_INSTALL
+                archiveVersionCode > installedVersionCode -> InstallRelation.UPDATE
+                archiveVersionCode < installedVersionCode -> InstallRelation.DOWNGRADE
+                else -> InstallRelation.REINSTALL
+            }
+
+            val totalBytes = apkFiles.sumOf { it.length() } + obbFiles.sumOf { it.length() }
+
+            Result.success(
+                StagedPackage(
+                    stagingDir = tempDir,
+                    apkFiles = apkFiles,
+                    obbFiles = obbFiles,
+                    appLabel = appLabel,
+                    packageName = pkgName,
+                    versionName = archiveVersionName,
+                    versionCode = archiveVersionCode,
+                    installedVersionName = installedVersionName,
+                    installedVersionCode = installedVersionCode,
+                    relation = relation,
+                    totalBytes = totalBytes,
+                    appIcon = appIcon
+                )
+            )
+        } catch (e: Throwable) {
+            tempDir.deleteRecursively()
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun installStagedPackage(
+        staged: StagedPackage,
+        prefs: AppPreferences,
+        onProgress: (String, Float?) -> Unit
+    ): Result<InstallOutcome> = withContext(Dispatchers.IO) {
+        val service = installService
+            ?: run {
+                staged.stagingDir.deleteRecursively()
+                return@withContext Result.failure(IllegalStateException(getString(R.string.err_shizuku_disconnected)))
+            }
+
+        var sessionId = -1
+        try {
+            onProgress(getString(R.string.prog_creating_session), 0.1f)
+            sessionId = service.createSession(
+                "com.android.vending",
+                prefs.allowDowngrade,
+                prefs.bypassLowTargetSdk,
+                prefs.grantAllPermissions
+            )
+            if (sessionId < 0) {
+                return@withContext Result.failure(IllegalStateException(getString(R.string.err_create_session)))
+            }
+
+            val totalSteps = staged.apkFiles.size + staged.obbFiles.size
+            var completedSteps = 0
+
+            staged.apkFiles.forEachIndexed { index, apk ->
+                val progress = 0.15f + (0.75f * (completedSteps.toFloat() / totalSteps.coerceAtLeast(1)))
+                onProgress(
+                    getString(R.string.prog_installing_part, index + 1, staged.apkFiles.size, apk.name),
+                    progress
+                )
+
+                val pfd = ParcelFileDescriptor.open(apk, ParcelFileDescriptor.MODE_READ_ONLY)
+                val writeResult = pfd.use {
+                    service.writeApk(sessionId, "split_$index.apk", apk.length(), it)
+                }
+                if (!writeResult.startsWith("Success")) {
+                    throw IllegalStateException(getString(R.string.err_write_apk, apk.name, writeResult))
+                }
+                completedSteps++
+            }
+
+            staged.obbFiles.forEachIndexed { index, obb ->
+                val progress = 0.15f + (0.75f * (completedSteps.toFloat() / totalSteps.coerceAtLeast(1)))
+                onProgress(
+                    getString(R.string.prog_copying_obb, index + 1, staged.obbFiles.size, obb.name),
+                    progress
+                )
+
+                val pfd = ParcelFileDescriptor.open(obb, ParcelFileDescriptor.MODE_READ_ONLY)
+                val obbResult = pfd.use {
+                    service.installObb(staged.packageName, obb.name, obb.length(), it)
+                }
+                if (!obbResult.startsWith("Success")) {
+                    throw IllegalStateException(getString(R.string.err_obb_copy, obb.name, obbResult))
+                }
+                completedSteps++
+            }
+
+            onProgress(getString(R.string.prog_committing), 0.95f)
+            val commitResult = service.commitSession(sessionId)
+            if (!commitResult.startsWith("Success")) {
+                throw IllegalStateException(getString(R.string.err_commit_failed, commitResult))
+            }
+
+            val verifiedInstaller = getActualInstallerPackage(staged.packageName)
+            onProgress(getString(R.string.prog_finished), 1f)
+
+            Result.success(
+                InstallOutcome(
+                    packageName = staged.packageName,
+                    appLabel = staged.appLabel,
+                    versionName = staged.versionName,
+                    verifiedInstaller = verifiedInstaller
+                )
+            )
+        } catch (e: Throwable) {
+            if (sessionId >= 0) {
+                try { service.abandonSession(sessionId) } catch (_: Throwable) {}
+            }
+            Result.failure(e)
+        } finally {
+            staged.stagingDir.deleteRecursively()
+        }
+    }
+
+    private fun getActualInstallerPackage(packageName: String): String? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                packageManager.getInstallSourceInfo(packageName).installingPackageName
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getInstallerPackageName(packageName)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun validateApkFile(file: File) {
+        if (!file.exists() || file.length() == 0L) {
+            throw IllegalStateException(getString(R.string.err_empty_file, file.name))
+        }
+        val header = ByteArray(4)
+        val read = file.inputStream().use { it.read(header) }
+        val isZipHeader = read == 4 &&
+                header[0] == 0x50.toByte() &&
+                header[1] == 0x4B.toByte() &&
+                header[2] == 0x03.toByte() &&
+                header[3] == 0x04.toByte()
+        if (!isZipHeader) {
+            throw IllegalStateException(getString(R.string.err_invalid_apk, file.name))
+        }
+    }
+
+    private fun extractArchiveContents(uri: Uri, tempDir: File): Pair<List<File>, List<File>> {
+        val abiRegex = Regex("""(^|[._-])(arm64_v8a|armeabi_v7a|x86_64|armeabi|x86)(?=[._-]|$)""")
+        val supportedAbis = Build.SUPPORTED_ABIS.map { it.lowercase().replace("-", "_") }
+
+        val archiveFile = File(tempDir, "source_archive.zip")
+        contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(archiveFile).use { output -> input.copyTo(output) }
+        } ?: throw IllegalStateException(getString(R.string.err_open_archive))
+
+        if (archiveFile.length() == 0L) {
+            throw IllegalStateException(getString(R.string.err_empty_source))
+        }
+
+        val apkDir = File(tempDir, "apks").apply { mkdirs() }
+        val obbDir = File(tempDir, "obbs").apply { mkdirs() }
+        val allApks = mutableListOf<File>()
+        val allObbs = mutableListOf<File>()
+
+        try {
+            ZipFile(archiveFile).use { zipFile ->
+                val entries = zipFile.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val safeName = File(entry.name).name
+                    if (entry.isDirectory || safeName.startsWith("._")) continue
+
+                    when {
+                        safeName.lowercase().endsWith(".apk") -> {
+                            val outFile = File(apkDir, safeName)
+                            zipFile.getInputStream(entry).use { input ->
+                                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                            }
+                            validateApkFile(outFile)
+                            allApks.add(outFile)
+                        }
+                        safeName.lowercase().endsWith(".obb") -> {
+                            val outFile = File(obbDir, safeName)
+                            zipFile.getInputStream(entry).use { input ->
+                                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                            }
+                            if (outFile.length() > 0L) {
+                                allObbs.add(outFile)
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            archiveFile.delete()
+        }
+
+        val availableAbis = allApks.mapNotNull { file ->
+            val normalized = file.name.lowercase().replace("-", "_")
+            abiRegex.find(normalized)?.groupValues?.get(2)
+        }.toSet()
+
+        val targetAbi = supportedAbis.firstOrNull { it in availableAbis }
+        if (availableAbis.isNotEmpty() && targetAbi == null) {
+            throw IllegalStateException(
+                getString(R.string.err_unsupported_abi, availableAbis.toString(), supportedAbis.toString())
+            )
+        }
+
+        val filteredApks = allApks.filter { file ->
+            val normalized = file.name.lowercase().replace("-", "_")
+            val entryAbi = abiRegex.find(normalized)?.groupValues?.get(2)
+            entryAbi == null || entryAbi == targetAbi
+        }
+
+        return Pair(filteredApks, allObbs)
+    }
+
+    private fun getFileName(uri: Uri): String {
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (cursor.moveToFirst() && idx >= 0) {
+                    val name = cursor.getString(idx)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        } catch (_: Throwable) {}
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "package.apk"
+    }
+}
+
+private fun drawableToImageBitmap(drawable: Drawable): ImageBitmap {
+    val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 128
+    val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 128
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    drawable.setBounds(0, 0, canvas.width, canvas.height)
+    drawable.draw(canvas)
+    return bitmap.asImageBitmap()
+}
+
+private fun loadHistory(context: Context): List<HistoryEntry> {
+    val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_HISTORY, null) ?: return emptyList()
+    return runCatching {
+        val arr = JSONArray(raw)
+        List(arr.length()) { idx ->
+            val obj = arr.getJSONObject(idx)
+            HistoryEntry(
+                packageName = obj.getString("packageName"),
+                appName = obj.getString("appName"),
+                versionName = obj.getString("versionName"),
+                timestamp = obj.getLong("timestamp"),
+                installer = obj.optString("installer").takeIf { it.isNotBlank() }
+            )
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun saveHistory(context: Context, entries: List<HistoryEntry>) {
+    val arr = JSONArray()
+    entries.take(15).forEach { item ->
+        arr.put(
+            JSONObject().apply {
+                put("packageName", item.packageName)
+                put("appName", item.appName)
+                put("versionName", item.versionName)
+                put("timestamp", item.timestamp)
+                put("installer", item.installer ?: "")
+            }
+        )
+    }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_HISTORY, arr.toString())
+        .apply()
+}
+
+@Composable
+fun MaterialYouTheme(
+    amoledBlack: Boolean = false,
+    content: @Composable () -> Unit
+) {
+    val context = LocalContext.current
+    val darkTheme = isSystemInDarkTheme()
+    val baseScheme = if (darkTheme) {
+        dynamicDarkColorScheme(context)
+    } else {
+        dynamicLightColorScheme(context)
+    }
+    val colorScheme = if (darkTheme && amoledBlack) {
+        baseScheme.copy(
+            background = Color.Black,
+            surface = Color.Black,
+            surfaceContainerLowest = Color.Black,
+            surfaceContainerLow = Color(0xFF0A0A0A),
+            surfaceContainer = Color(0xFF121212),
+            surfaceContainerHigh = Color(0xFF1A1A1A),
+            surfaceContainerHighest = Color(0xFF222222)
+        )
+    } else {
+        baseScheme
+    }
+    MaterialTheme(colorScheme = colorScheme, content = content)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PlayMaskScreen(
+    shizukuRunning: Boolean,
+    shizukuReady: Boolean,
+    incomingFile: IncomingFile?,
+    startupError: String?,
+    prefs: AppPreferences,
+    onUpdatePrefs: (AppPreferences) -> Unit,
+    onConsumeIncomingFile: () -> Unit,
+    onRequestShizuku: () -> Unit,
+    onPreparePackage: suspend (Uri, (String) -> Unit) -> Result<StagedPackage>,
+    onCommitStaged: suspend (StagedPackage, AppPreferences, (String, Float?) -> Unit) -> Result<InstallOutcome>,
+    onLaunchApp: (String) -> Unit,
+    onUninstallApp: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val idleStatus = stringResource(R.string.status_idle)
+    val completedStatus = stringResource(R.string.status_completed)
+
+    var isInstalling by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf(idleStatus) }
+    var progressValue by remember { mutableStateOf<Float?>(null) }
+    var completedOutcome by remember { mutableStateOf<InstallOutcome?>(null) }
+    var stagedPreview by remember { mutableStateOf<StagedPackage?>(null) }
+    var showCreditsDialog by remember { mutableStateOf(false) }
+    var lastAttemptedUri by remember { mutableStateOf<Uri?>(null) }
+    var lastInstallFailed by remember { mutableStateOf(false) }
+    var historyList by remember { mutableStateOf(loadHistory(context)) }
+
+    LaunchedEffect(startupError) {
+        if (!startupError.isNullOrBlank()) {
+            statusText = startupError
+        }
+    }
+
+    fun executeCommit(staged: StagedPackage, overridePrefs: AppPreferences = prefs) {
+        isInstalling = true
+        lastInstallFailed = false
+        progressValue = null
+        scope.launch {
+            val res = onCommitStaged(staged, overridePrefs) { msg, prog ->
+                statusText = msg
+                progressValue = prog
+            }
+            isInstalling = false
+            res.onSuccess { outcome ->
+                lastInstallFailed = false
+                statusText = completedStatus
+                completedOutcome = outcome
+
+                if (!outcome.packageName.isNullOrBlank()) {
+                    val newEntry = HistoryEntry(
+                        packageName = outcome.packageName,
+                        appName = outcome.appLabel,
+                        versionName = outcome.versionName,
+                        timestamp = System.currentTimeMillis(),
+                        installer = outcome.verifiedInstaller
+                    )
+                    val updated = listOf(newEntry) + historyList.filterNot { it.packageName == outcome.packageName }
+                    historyList = updated.take(15)
+                    saveHistory(context, historyList)
+                }
+            }.onFailure { err ->
+                lastInstallFailed = true
+                statusText = context.getString(R.string.status_error, err.message ?: "")
+            }
+        }
+    }
+
+    fun startFlow(uri: Uri, skipPreview: Boolean) {
+        if (isInstalling) return
+        isInstalling = true
+        lastAttemptedUri = uri
+        lastInstallFailed = false
+        progressValue = null
+        scope.launch {
+            val prepRes = onPreparePackage(uri) { msg ->
+                statusText = msg
+            }
+            prepRes.onSuccess { staged ->
+                if (skipPreview) {
+                    executeCommit(staged, prefs)
+                } else {
+                    isInstalling = false
+                    statusText = idleStatus
+                    stagedPreview = staged
+                }
+            }.onFailure { err ->
+                isInstalling = false
+                lastInstallFailed = true
+                statusText = context.getString(R.string.status_error, err.message ?: "")
+            }
+        }
+    }
+
+    val pickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) startFlow(uri, skipPreview = false)
+    }
+
+    LaunchedEffect(shizukuReady, incomingFile) {
+        if (incomingFile != null && !shizukuReady) {
+            statusText = context.getString(R.string.status_file_ready, incomingFile.name)
+            return@LaunchedEffect
+        }
+        if (!shizukuReady || isInstalling) return@LaunchedEffect
+
+        if (incomingFile != null) {
+            val uriToInstall = incomingFile.uri
+            onConsumeIncomingFile()
+            startFlow(uriToInstall, skipPreview = prefs.autoInstallOnOpenWith)
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            LargeTopAppBar(
+                title = {
+                    Text(stringResource(R.string.app_name), fontWeight = FontWeight.Bold)
+                },
+                actions = {
+                    IconButton(onClick = { showCreditsDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = stringResource(R.string.info_content_desc)
+                        )
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            ElevatedCard(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = if (shizukuReady)
+                        MaterialTheme.colorScheme.secondaryContainer
+                    else
+                        MaterialTheme.colorScheme.errorContainer
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Icon(
+                        imageVector = if (shizukuReady) Icons.Rounded.Verified else Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = if (shizukuReady)
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        else
+                            MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when {
+                                shizukuReady -> stringResource(R.string.shizuku_active)
+                                shizukuRunning -> stringResource(R.string.shizuku_permission_required)
+                                else -> stringResource(R.string.shizuku_not_running)
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = when {
+                                shizukuReady -> stringResource(R.string.spoofing_active)
+                                shizukuRunning -> stringResource(R.string.tap_to_grant)
+                                else -> stringResource(R.string.start_shizuku_hint)
+                            },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (!shizukuReady && shizukuRunning) {
+                        FilledTonalButton(onClick = onRequestShizuku) {
+                            Text(stringResource(R.string.authorize))
+                        }
+                    }
+                }
+            }
+
+            Card(
+                shape = RoundedCornerShape(28.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.InstallMobile,
+                        contentDescription = null,
+                        modifier = Modifier.size(56.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    AnimatedVisibility(visible = isInstalling) {
+                        if (progressValue == null) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { progressValue ?: 0f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { pickerLauncher.launch(arrayOf("*/*")) },
+                        enabled = shizukuReady && !isInstalling,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.select_file_btn))
+                    }
+                    if (lastInstallFailed && lastAttemptedUri != null && !isInstalling) {
+                        OutlinedButton(
+                            onClick = { lastAttemptedUri?.let { startFlow(it, skipPreview = false) } },
+                            enabled = shizukuReady,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.retry_same_file_btn))
+                        }
+                    }
+                }
+            }
+
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.install_options_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                    FlagSwitchRow(
+                        title = stringResource(R.string.flag_downgrade_title),
+                        subtitle = stringResource(R.string.flag_downgrade_sub),
+                        checked = prefs.allowDowngrade,
+                        enabled = !isInstalling,
+                        onCheckedChange = { onUpdatePrefs(prefs.copy(allowDowngrade = it)) }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    FlagSwitchRow(
+                        title = stringResource(R.string.flag_low_sdk_title),
+                        subtitle = stringResource(R.string.flag_low_sdk_sub),
+                        checked = prefs.bypassLowTargetSdk,
+                        enabled = !isInstalling,
+                        onCheckedChange = { onUpdatePrefs(prefs.copy(bypassLowTargetSdk = it)) }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    FlagSwitchRow(
+                        title = stringResource(R.string.flag_grant_perms_title),
+                        subtitle = stringResource(R.string.flag_grant_perms_sub),
+                        checked = prefs.grantAllPermissions,
+                        enabled = !isInstalling,
+                        onCheckedChange = { onUpdatePrefs(prefs.copy(grantAllPermissions = it)) }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    FlagSwitchRow(
+                        title = stringResource(R.string.opt_auto_open_with_title),
+                        subtitle = stringResource(R.string.opt_auto_open_with_sub),
+                        checked = prefs.autoInstallOnOpenWith,
+                        enabled = !isInstalling,
+                        onCheckedChange = { onUpdatePrefs(prefs.copy(autoInstallOnOpenWith = it)) }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    FlagSwitchRow(
+                        title = stringResource(R.string.opt_amoled_title),
+                        subtitle = stringResource(R.string.opt_amoled_sub),
+                        checked = prefs.amoledBlack,
+                        enabled = true,
+                        onCheckedChange = { onUpdatePrefs(prefs.copy(amoledBlack = it)) }
+                    )
+                }
+            }
+
+            if (historyList.isNotEmpty()) {
+                Card(
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = stringResource(R.string.history_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            TextButton(
+                                onClick = {
+                                    historyList = emptyList()
+                                    saveHistory(context, emptyList())
+                                }
+                            ) {
+                                Text(stringResource(R.string.history_clear))
+                            }
+                        }
+
+                        historyList.forEachIndexed { index, entry ->
+                            if (index > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                            }
+                            HistoryItemRow(
+                                entry = entry,
+                                onOpen = { onLaunchApp(entry.packageName) },
+                                onUninstall = { onUninstallApp(entry.packageName) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    stagedPreview?.let { staged ->
+        PackagePreviewBottomSheet(
+            staged = staged,
+            allowDowngrade = prefs.allowDowngrade,
+            onToggleDowngrade = { enabled ->
+                onUpdatePrefs(prefs.copy(allowDowngrade = enabled))
+            },
+            onDismiss = {
+                staged.stagingDir.deleteRecursively()
+                stagedPreview = null
+            },
+            onConfirmInstall = { enableDowngradeNow ->
+                val effectivePrefs = if (enableDowngradeNow && !prefs.allowDowngrade) {
+                    val updated = prefs.copy(allowDowngrade = true)
+                    onUpdatePrefs(updated)
+                    updated
+                } else {
+                    prefs
+                }
+                stagedPreview = null
+                executeCommit(staged, effectivePrefs)
+            }
+        )
+    }
+
+    if (showCreditsDialog) {
+        CreditsDialog(onDismiss = { showCreditsDialog = false })
+    }
+
+    completedOutcome?.let { outcome ->
+        val pkg = outcome.packageName.orEmpty()
+        val installer = outcome.verifiedInstaller
+        val isPlayStore = installer == "com.android.vending"
+
+        AlertDialog(
+            onDismissRequest = { completedOutcome = null },
+            icon = { Icon(Icons.Rounded.CheckCircle, contentDescription = null) },
+            title = { Text(stringResource(R.string.dialog_done_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        if (pkg.isNotBlank()) stringResource(R.string.dialog_done_msg_pkg, pkg)
+                        else stringResource(R.string.dialog_done_msg_generic)
+                    )
+                    if (!installer.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isPlayStore)
+                                MaterialTheme.colorScheme.secondaryContainer
+                            else
+                                MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isPlayStore) Icons.Rounded.Verified else Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (isPlayStore)
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    else
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = if (isPlayStore)
+                                        stringResource(R.string.verified_source_badge, installer)
+                                    else
+                                        stringResource(R.string.unverified_source_badge, installer),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (pkg.isNotBlank()) {
+                    Button(onClick = {
+                        completedOutcome = null
+                        onLaunchApp(pkg)
+                    }) {
+                        Text(stringResource(R.string.open_app))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { completedOutcome = null }) {
+                    Text(stringResource(R.string.close))
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PackagePreviewBottomSheet(
+    staged: StagedPackage,
+    allowDowngrade: Boolean,
+    onToggleDowngrade: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirmInstall: (Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val formattedSize = remember(staged.totalBytes) {
+        Formatter.formatShortFileSize(context, staged.totalBytes)
+    }
+    var autoEnableDowngrade by remember(staged) {
+        mutableStateOf(staged.relation == InstallRelation.DOWNGRADE && !allowDowngrade)
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                if (staged.appIcon != null) {
+                    Image(
+                        bitmap = staged.appIcon,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(64.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Android,
+                                contentDescription = null,
+                                modifier = Modifier.size(36.dp),
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = staged.appLabel,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = staged.packageName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = stringResource(R.string.preview_details, formattedSize, staged.apkFiles.size),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            val badgeColors = when (staged.relation) {
+                InstallRelation.NEW_INSTALL -> Pair(
+                    MaterialTheme.colorScheme.primaryContainer,
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                InstallRelation.UPDATE -> Pair(
+                    MaterialTheme.colorScheme.secondaryContainer,
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                )
+                InstallRelation.DOWNGRADE -> Pair(
+                    MaterialTheme.colorScheme.errorContainer,
+                    MaterialTheme.colorScheme.onErrorContainer
+                )
+                InstallRelation.REINSTALL -> Pair(
+                    MaterialTheme.colorScheme.surfaceVariant,
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = badgeColors.first,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = when (staged.relation) {
+                            InstallRelation.NEW_INSTALL -> stringResource(R.string.preview_new_install)
+                            InstallRelation.UPDATE -> stringResource(R.string.preview_update)
+                            InstallRelation.DOWNGRADE -> stringResource(R.string.preview_downgrade)
+                            InstallRelation.REINSTALL -> stringResource(R.string.preview_reinstall)
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeColors.second
+                    )
+                    Text(
+                        text = if (staged.installedVersionName != null) {
+                            stringResource(
+                                R.string.preview_version_change,
+                                staged.installedVersionName,
+                                staged.versionName
+                            )
+                        } else {
+                            "v${staged.versionName} (${staged.versionCode})"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = badgeColors.second
+                    )
+                }
+            }
+
+            if (staged.obbFiles.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderZip,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Text(
+                            text = stringResource(R.string.preview_obb_included, staged.obbFiles.size),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
+                }
+            }
+
+            if (staged.relation == InstallRelation.DOWNGRADE && !allowDowngrade) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = autoEnableDowngrade,
+                            role = Role.Checkbox,
+                            onValueChange = {
+                                autoEnableDowngrade = it
+                                onToggleDowngrade(it)
+                            }
+                        )
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Checkbox(checked = autoEnableDowngrade, onCheckedChange = null)
+                    Text(
+                        text = stringResource(R.string.preview_enable_downgrade_hint),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp)
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+                Button(
+                    onClick = { onConfirmInstall(autoEnableDowngrade) },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(50.dp)
+                ) {
+                    Icon(Icons.Rounded.DownloadDone, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.install_btn))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun HistoryItemRow(
+    entry: HistoryEntry,
+    onOpen: () -> Unit,
+    onUninstall: () -> Unit
+) {
+    val context = LocalContext.current
+    val appIcon = remember(entry.packageName) {
+        runCatching {
+            drawableToImageBitmap(context.packageManager.getApplicationIcon(entry.packageName))
+        }.getOrNull()
+    }
+    val formattedDate = remember(entry.timestamp) {
+        SimpleDateFormat("dd/MM/yy HH:mm", Locale.getDefault()).format(Date(entry.timestamp))
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (appIcon != null) {
+            Image(
+                bitmap = appIcon,
+                contentDescription = null,
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+            )
+        } else {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.size(42.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Android,
+                        contentDescription = null,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = entry.appName,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "v${entry.versionName} • $formattedDate",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        IconButton(onClick = onOpen, enabled = appIcon != null) {
+            Icon(
+                imageVector = Icons.Rounded.OpenInNew,
+                contentDescription = stringResource(R.string.open_app)
+            )
+        }
+        IconButton(onClick = onUninstall, enabled = appIcon != null) {
+            Icon(
+                imageVector = Icons.Rounded.DeleteOutline,
+                contentDescription = stringResource(R.string.history_uninstall)
+            )
+        }
+    }
+}
+
+@Composable
+fun CreditsDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val versionName = remember {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0"
+        }.getOrDefault("1.0")
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = null,
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        ImageView(ctx).apply {
+                            setImageDrawable(ctx.packageManager.getApplicationIcon(ctx.packageName))
+                        }
+                    },
+                    modifier = Modifier
+                        .size(76.dp)
+                        .clip(CircleShape)
+                )
+                Text(
+                    text = "${stringResource(R.string.app_name)} v$versionName",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = stringResource(R.string.credits_created_by),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.credits_subtitle),
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL)))
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = GitHubIcon,
+                            contentDescription = stringResource(R.string.github),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.github))
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(INSTAGRAM_URL)))
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            imageVector = InstagramIcon,
+                            contentDescription = stringResource(R.string.instagram),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.instagram))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.close))
+            }
+        }
+    )
+}
+
+private val GitHubIcon: ImageVector by lazy {
+    val nodes = PathParser().parsePathString(
+        "M12,2C6.477,2 2,6.484 2,12.017c0,4.425 2.865,8.18 6.839,9.504 0.5,0.092 0.682,-0.217 0.682,-0.483 0,-0.237 -0.008,-0.868 -0.013,-1.703 -2.782,0.605 -3.369,-1.343 -3.369,-1.343 -0.454,-1.158 -1.11,-1.466 -1.11,-1.466 -0.908,-0.62 0.069,-0.608 0.069,-0.608 1.003,0.07 1.53,1.032 1.53,1.032 0.892,1.53 2.341,1.088 2.91,0.832 0.092,-0.647 0.35,-1.088 0.636,-1.338 -2.22,-0.253 -4.555,-1.113 -4.555,-4.951 0,-1.093 0.39,-1.988 1.029,-2.688 -0.103,-0.253 -0.446,-1.272 0.098,-2.65 0,0 0.84,-0.27 2.75,1.026A9.564,9.564 0,0 1,12 6.844c0.85,0.004 1.705,0.115 2.504,0.337 1.909,-1.296 2.747,-1.027 2.747,-1.027 0.546,1.379 0.202,2.398 0.1,2.651 0.64,0.7 1.028,1.595 1.028,2.688 0,3.848 -2.339,4.695 -4.566,4.943 0.359,0.309 0.678,0.92 0.678,1.855 0,1.338 -0.012,2.419 -0.012,2.747 0,0.268 0.18,0.58 0.688,0.482A10.019,10.019 0,0 0,22 12.017C22,6.484 17.522,2 12,2Z"
+    ).toNodes()
+    ImageVector.Builder(
+        name = "GitHub",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).addPath(
+        pathData = nodes,
+        fill = SolidColor(Color.Black)
+    ).build()
+}
+
+private val InstagramIcon: ImageVector by lazy {
+    val nodes = PathParser().parsePathString(
+        "M7.8,2h8.4C19.4,2 22,4.6 22,7.8v8.4a5.8,5.8 0,0 1,-5.8 5.8H7.8C4.6,22 2,19.4 2,16.2V7.8A5.8,5.8 0,0 1,7.8 2m-.2,2A3.6,3.6 0,0 0,4 7.6v8.8C4,18.39 5.61,20 7.6,20h8.8a3.6,3.6 0,0 0,3.6 -3.6V7.6C20,5.61 18.39,4 16.4,4H7.6m9.65,1.5a1.25,1.25 0,0 1,1.25 1.25A1.25,1.25 0,0 1,17.25 8 1.25,1.25 0,0 1,16 6.75a1.25,1.25 0,0 1,1.25 -1.25M12,7a5,5 0,0 1,5 5 5,5 0,0 1,-5 5 5,5 0,0 1,-5 -5 5,5 0,0 1,5 -5m0,2a3,3 0,0 0,-3 3 3,3 0,0 0,3 3 3,3 0,0 0,3 -3 3,3 0,0 0,-3 -3Z"
+    ).toNodes()
+    ImageVector.Builder(
+        name = "Instagram",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).addPath(
+        pathData = nodes,
+        fill = SolidColor(Color.Black)
+    ).build()
+}
+
+@Composable
+fun FlagSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            enabled = enabled
+        )
+    }
+}
