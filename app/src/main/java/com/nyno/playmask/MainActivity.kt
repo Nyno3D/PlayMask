@@ -1,5 +1,6 @@
 package com.nyno.playmask
 
+import android.Manifest
 import android.app.Activity
 import android.app.LocaleManager
 import android.content.ComponentName
@@ -56,7 +57,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -235,6 +238,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        cleanStaleCacheAsync()
+
         try {
             handleIncomingIntent(intent)
         } catch (e: Throwable) {
@@ -273,7 +278,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onConsumeIncomingFile = { incomingFileState.value = null },
                     onRequestShizuku = { requestShizukuPermission() },
-                    onPreparePackage = { uri, onStatus -> preparePackage(uri, onStatus) },
+                    onPreparePackage = { uri, onProgress -> preparePackage(uri, onProgress) },
                     onCommitStaged = { staged, activePrefs, selectedIds, onProgress ->
                         installStagedPackage(staged, activePrefs, selectedIds, onProgress)
                     },
@@ -319,6 +324,18 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Throwable) {}
         super.onDestroy()
+    }
+
+    private fun cleanStaleCacheAsync() {
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching {
+                cacheDir.listFiles()?.forEach { child ->
+                    if (child.name.startsWith("playmask_")) {
+                        child.deleteRecursively()
+                    }
+                }
+            }
+        }
     }
 
     private fun loadPreferences(): AppPreferences {
@@ -548,22 +565,48 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun preparePackage(
         uri: Uri,
-        onStatus: (String) -> Unit
+        onProgress: (String, Float?) -> Unit
     ): Result<StagedPackage> = withContext(Dispatchers.IO) {
         val tempDir = File(cacheDir, "playmask_${System.currentTimeMillis()}")
         try {
             val fileName = getFileName(uri)
+            val sourceSize = getFileSize(uri)
             tempDir.mkdirs()
 
             if (fileName.lowercase().endsWith(".apk")) {
-                onStatus(getString(R.string.prog_preparing, fileName))
+                onProgress(
+                    if (sourceSize > 0L) getString(R.string.prog_preparing_pct, fileName, 0)
+                    else getString(R.string.prog_preparing, fileName),
+                    if (sourceSize > 0L) 0f else null
+                )
                 val outApk = File(tempDir, "base.apk")
                 contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(outApk).use { output -> input.copyTo(output) }
+                    FileOutputStream(outApk).use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        var copied = 0L
+                        var lastPct = -1
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            copied += read
+                            if (sourceSize > 0L) {
+                                val pct = ((copied * 90) / sourceSize).toInt().coerceIn(0, 90)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onProgress(
+                                        getString(R.string.prog_preparing_pct, fileName, pct),
+                                        pct / 100f
+                                    )
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
                 } ?: throw IllegalStateException(getString(R.string.err_read_file))
                 validateApkFile(outApk)
 
-                onStatus(getString(R.string.prog_inspecting, fileName))
+                onProgress(getString(R.string.prog_inspecting, fileName), 0.95f)
                 val meta = inspectBaseApkMetadata(outApk, fileName)
                 val baseComponent = BundleComponent(
                     id = "apk_base",
@@ -593,8 +636,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            onStatus(getString(R.string.prog_extracting, fileName))
-            val extracted = extractArchiveContents(uri, tempDir)
+            val extracted = extractArchiveContents(uri, tempDir, fileName, sourceSize, onProgress)
             val allApks = extracted.first
             val allObbs = extracted.second
 
@@ -602,7 +644,7 @@ class MainActivity : ComponentActivity() {
                 throw IllegalStateException(getString(R.string.err_no_valid_apk))
             }
 
-            onStatus(getString(R.string.prog_inspecting, fileName))
+            onProgress(getString(R.string.prog_inspecting, fileName), 0.96f)
             val baseSplitRegex = Regex("""(?i)^base-[a-z0-9_-]+\.apk$""")
             val baseApk = allApks.firstOrNull {
                 !it.name.startsWith("split_", ignoreCase = true) &&
@@ -1021,10 +1063,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun extractArchiveContents(uri: Uri, tempDir: File): Pair<List<File>, List<File>> {
+    private fun extractArchiveContents(
+        uri: Uri,
+        tempDir: File,
+        fileName: String,
+        sourceSize: Long,
+        onProgress: (String, Float?) -> Unit
+    ): Pair<List<File>, List<File>> {
         val archiveFile = File(tempDir, "source_archive.zip")
+        var lastDisplayedPct = -1
+
+        onProgress(
+            if (sourceSize > 0L) getString(R.string.prog_extracting_pct, fileName, 0)
+            else getString(R.string.prog_extracting, fileName),
+            if (sourceSize > 0L) 0f else null
+        )
+
         contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(archiveFile).use { output -> input.copyTo(output) }
+            FileOutputStream(archiveFile).use { output ->
+                val buffer = ByteArray(32 * 1024)
+                var copied = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    output.write(buffer, 0, read)
+                    copied += read
+                    if (sourceSize > 0L) {
+                        val pct = ((copied * 35) / sourceSize).toInt().coerceIn(0, 35)
+                        if (pct != lastDisplayedPct) {
+                            lastDisplayedPct = pct
+                            onProgress(
+                                getString(R.string.prog_extracting_pct, fileName, pct),
+                                pct / 100f
+                            )
+                        }
+                    }
+                }
+                output.flush()
+            }
         } ?: throw IllegalStateException(getString(R.string.err_open_archive))
 
         if (archiveFile.length() == 0L) {
@@ -1038,6 +1114,22 @@ class MainActivity : ComponentActivity() {
 
         try {
             ZipFile(archiveFile).use { zipFile ->
+                var totalExtractBytes = 0L
+                val countEntries = zipFile.entries()
+                while (countEntries.hasMoreElements()) {
+                    val entry = countEntries.nextElement()
+                    val safeName = File(entry.name).name
+                    if (entry.isDirectory || safeName.startsWith("._")) continue
+                    val lower = safeName.lowercase()
+                    if (lower.endsWith(".apk") || lower.endsWith(".obb")) {
+                        if (entry.size > 0L) {
+                            totalExtractBytes += entry.size
+                        }
+                    }
+                }
+
+                var extractedBytes = 0L
+                val buffer = ByteArray(32 * 1024)
                 val entries = zipFile.entries()
                 while (entries.hasMoreElements()) {
                     val entry = entries.nextElement()
@@ -1048,7 +1140,25 @@ class MainActivity : ComponentActivity() {
                         safeName.lowercase().endsWith(".apk") -> {
                             val outFile = File(apkDir, safeName)
                             zipFile.getInputStream(entry).use { input ->
-                                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                                FileOutputStream(outFile).use { output ->
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read == -1) break
+                                        output.write(buffer, 0, read)
+                                        extractedBytes += read
+                                        if (totalExtractBytes > 0L) {
+                                            val pct = (35 + ((extractedBytes * 60) / totalExtractBytes)).toInt().coerceIn(35, 95)
+                                            if (pct != lastDisplayedPct) {
+                                                lastDisplayedPct = pct
+                                                onProgress(
+                                                    getString(R.string.prog_extracting_pct, fileName, pct),
+                                                    pct / 100f
+                                                )
+                                            }
+                                        }
+                                    }
+                                    output.flush()
+                                }
                             }
                             validateApkFile(outFile)
                             allApks.add(outFile)
@@ -1056,7 +1166,25 @@ class MainActivity : ComponentActivity() {
                         safeName.lowercase().endsWith(".obb") -> {
                             val outFile = File(obbDir, safeName)
                             zipFile.getInputStream(entry).use { input ->
-                                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                                FileOutputStream(outFile).use { output ->
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read == -1) break
+                                        output.write(buffer, 0, read)
+                                        extractedBytes += read
+                                        if (totalExtractBytes > 0L) {
+                                            val pct = (35 + ((extractedBytes * 60) / totalExtractBytes)).toInt().coerceIn(35, 95)
+                                            if (pct != lastDisplayedPct) {
+                                                lastDisplayedPct = pct
+                                                onProgress(
+                                                    getString(R.string.prog_extracting_pct, fileName, pct),
+                                                    pct / 100f
+                                                )
+                                            }
+                                        }
+                                    }
+                                    output.flush()
+                                }
                             }
                             if (outFile.length() > 0L) {
                                 allObbs.add(outFile)
@@ -1083,6 +1211,19 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Throwable) {}
         return uri.lastPathSegment?.substringAfterLast('/') ?: "package.apk"
+    }
+
+    private fun getFileSize(uri: Uri): Long {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (cursor.moveToFirst() && idx >= 0 && !cursor.isNull(idx)) {
+                    val size = cursor.getLong(idx)
+                    if (size > 0L) return size
+                }
+            }
+        } catch (_: Throwable) {}
+        return -1L
     }
 }
 
@@ -1216,7 +1357,7 @@ fun PlayMaskScreen(
     onUpdatePrefs: (AppPreferences) -> Unit,
     onConsumeIncomingFile: () -> Unit,
     onRequestShizuku: () -> Unit,
-    onPreparePackage: suspend (Uri, (String) -> Unit) -> Result<StagedPackage>,
+    onPreparePackage: suspend (Uri, (String, Float?) -> Unit) -> Result<StagedPackage>,
     onCommitStaged: suspend (StagedPackage, AppPreferences, Set<String>?, (String, Float?) -> Unit) -> Result<InstallOutcome>,
     onCheckOta: suspend () -> Result<OtaReleaseInfo?>,
     onDownloadAndInstallOta: suspend (OtaReleaseInfo, (String, Float?) -> Unit) -> Result<Unit>,
@@ -1242,6 +1383,10 @@ fun PlayMaskScreen(
     var lastAttemptedUri by remember { mutableStateOf<Uri?>(null) }
     var lastInstallFailed by remember { mutableStateOf(false) }
     var historyList by remember { mutableStateOf(loadHistory(context)) }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
 
     LaunchedEffect(startupError) {
         if (!startupError.isNullOrBlank()) {
@@ -1304,19 +1449,22 @@ fun PlayMaskScreen(
         lastInstallFailed = false
         progressValue = null
         scope.launch {
-            val prepRes = onPreparePackage(uri) { msg ->
+            val prepRes = onPreparePackage(uri) { msg, prog ->
                 statusText = msg
+                progressValue = prog
             }
             prepRes.onSuccess { staged ->
                 if (skipPreview) {
                     executeCommit(staged, prefs, selectedIds = null)
                 } else {
                     isInstalling = false
+                    progressValue = null
                     statusText = idleStatus
                     stagedPreview = staged
                 }
             }.onFailure { err ->
                 isInstalling = false
+                progressValue = null
                 lastInstallFailed = true
                 statusText = context.getString(R.string.status_error, err.message ?: "")
             }
@@ -1661,6 +1809,11 @@ fun PlayMaskScreen(
             },
             onStartUpdate = {
                 if (isUpdatingOta) return@OtaUpdateDialog
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
                 isUpdatingOta = true
                 otaProgressValue = null
                 scope.launch {

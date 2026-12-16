@@ -100,4 +100,9 @@
     <string name="bundle_select_all">Tout</string>
     <string name="bundle_select_recommended">Recommandés</string>
     <string name="bundle_required_tag">Requis</string>
+    <string name="prog_preparing_pct">Préparation de %1$s… %2$d%%</string>
+    <string name="prog_extracting_pct">Extraction des splits depuis %1$s… %2$d%%</string>
+    <string name="ota_notif_channel_name">Mises à jour OTA</string>
+    <string name="ota_completed_notif_title">PlayMask mis à jour</string>
+    <string name="ota_completed_notif_text">Mis à jour vers v%1$s. Appuyez pour ouvrir.</string>
 </resources>
