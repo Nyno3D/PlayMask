@@ -1,6 +1,8 @@
 <resources>
     <string name="app_name">PlayMask</string>
     <string name="info_content_desc">App info and credits</string>
+    <string name="change_language">Change language</string>
+    <string name="system_default_language">System default</string>
     <string name="shizuku_active">Shizuku / Sui active</string>
     <string name="shizuku_permission_required">Permission required</string>
     <string name="shizuku_not_running">Shizuku not running</string>
@@ -25,6 +27,20 @@
     <string name="opt_auto_open_with_sub">Skip preview sheet when launched from a file manager</string>
     <string name="opt_amoled_title">AMOLED Pure Black mode</string>
     <string name="opt_amoled_sub">Use pure #000000 background in dark theme</string>
+    <string name="opt_auto_ota_title">Auto-check OTA updates</string>
+    <string name="opt_auto_ota_sub">Check GitHub Releases automatically on startup</string>
+    <string name="ota_check_btn">Check for OTA updates</string>
+    <string name="ota_checking">Checking GitHub Releases…</string>
+    <string name="ota_up_to_date">PlayMask is up to date (v%1$s)</string>
+    <string name="ota_check_failed">Update check failed: %1$s</string>
+    <string name="ota_available_title">Update available</string>
+    <string name="ota_version_diff">v%1$s → v%2$s</string>
+    <string name="ota_no_changelog">No release notes provided.</string>
+    <string name="ota_update_now">Update now</string>
+    <string name="ota_open_github">Open on GitHub</string>
+    <string name="ota_later">Later</string>
+    <string name="ota_downloading">Downloading update… %1$d%%</string>
+    <string name="ota_installing">Installing update via Shizuku / Sui…</string>
     <string name="dialog_done_title">Installation completed</string>
     <string name="dialog_done_msg_pkg">Package %1$s installed successfully.\nDo you want to open the app now?</string>
     <string name="dialog_done_msg_generic">App installed successfully.</string>
@@ -75,4 +91,13 @@
     <string name="err_check_shizuku">Shizuku check error: %1$s</string>
     <string name="err_perm_shizuku">Shizuku permission error: %1$s</string>
     <string name="err_bind_service">UserService connection error: %1$s</string>
+    <string name="bundle_contents_title">Bundle contents</string>
+    <string name="bundle_selected_summary">%1$d of \%2$d selected</string>
+    <string name="bundle_base_arch_group">Base &amp; Architecture (auto)</string>
+    <string name="bundle_languages_group">Languages</string>
+    <string name="bundle_obb_group">OBB Data Files</string>
+    <string name="bundle_other_splits_group">Density &amp; Extra Splits</string>
+    <string name="bundle_select_all">All</string>
+    <string name="bundle_select_recommended">Recommended</string>
+    <string name="bundle_required_tag">Required</string>
 </resources>

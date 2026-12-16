@@ -91,4 +91,13 @@
     <string name="err_check_shizuku">Erro ao verificar Shizuku: %1$s</string>
     <string name="err_perm_shizuku">Erro de permissão Shizuku: %1$s</string>
     <string name="err_bind_service">Erro de conexão UserService: %1$s</string>
+    <string name="bundle_contents_title">Conteúdo do pacote</string>
+    <string name="bundle_selected_summary">%1$d de \%2$d selecionados</string>
+    <string name="bundle_base_arch_group">Base e Arquitetura (auto)</string>
+    <string name="bundle_languages_group">Idiomas</string>
+    <string name="bundle_obb_group">Arquivos de dados OBB</string>
+    <string name="bundle_other_splits_group">Densidade e splits extras</string>
+    <string name="bundle_select_all">Todos</string>
+    <string name="bundle_select_recommended">Recomendados</string>
+    <string name="bundle_required_tag">Obrigatório</string>
 </resources>

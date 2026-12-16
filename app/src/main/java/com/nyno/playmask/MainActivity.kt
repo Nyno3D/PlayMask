@@ -19,6 +19,7 @@ import android.os.LocaleList
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.format.Formatter
+import android.util.DisplayMetrics
 import android.widget.ImageView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,6 +28,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -121,10 +123,25 @@ enum class InstallRelation {
     NEW_INSTALL, UPDATE, DOWNGRADE, REINSTALL
 }
 
+enum class BundleComponentType {
+    BASE, ARCHITECTURE, LANGUAGE, DENSITY, FEATURE, OBB
+}
+
+data class BundleComponent(
+    val id: String,
+    val file: File,
+    val type: BundleComponentType,
+    val displayName: String,
+    val subLabel: String,
+    val sizeBytes: Long,
+    val required: Boolean,
+    val defaultSelected: Boolean
+)
+
 data class StagedPackage(
     val stagingDir: File,
-    val apkFiles: List<File>,
-    val obbFiles: List<File>,
+    val components: List<BundleComponent>,
+    val detectedAbi: String?,
     val appLabel: String,
     val packageName: String,
     val versionName: String,
@@ -132,7 +149,6 @@ data class StagedPackage(
     val installedVersionName: String?,
     val installedVersionCode: Long?,
     val relation: InstallRelation,
-    val totalBytes: Long,
     val appIcon: ImageBitmap?
 )
 
@@ -258,8 +274,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeIncomingFile = { incomingFileState.value = null },
                     onRequestShizuku = { requestShizukuPermission() },
                     onPreparePackage = { uri, onStatus -> preparePackage(uri, onStatus) },
-                    onCommitStaged = { staged, activePrefs, onProgress ->
-                        installStagedPackage(staged, activePrefs, onProgress)
+                    onCommitStaged = { staged, activePrefs, selectedIds, onProgress ->
+                        installStagedPackage(staged, activePrefs, selectedIds, onProgress)
                     },
                     onCheckOta = { checkLatestGithubRelease() },
                     onDownloadAndInstallOta = { release, onProgress ->
@@ -539,9 +555,6 @@ class MainActivity : ComponentActivity() {
             val fileName = getFileName(uri)
             tempDir.mkdirs()
 
-            val apkFiles: List<File>
-            val obbFiles: List<File>
-
             if (fileName.lowercase().endsWith(".apk")) {
                 onStatus(getString(R.string.prog_preparing, fileName))
                 val outApk = File(tempDir, "base.apk")
@@ -549,75 +562,226 @@ class MainActivity : ComponentActivity() {
                     FileOutputStream(outApk).use { output -> input.copyTo(output) }
                 } ?: throw IllegalStateException(getString(R.string.err_read_file))
                 validateApkFile(outApk)
-                apkFiles = listOf(outApk)
-                obbFiles = emptyList()
-            } else {
-                onStatus(getString(R.string.prog_extracting, fileName))
-                val extracted = extractArchiveContents(uri, tempDir)
-                apkFiles = extracted.first
-                obbFiles = extracted.second
+
+                onStatus(getString(R.string.prog_inspecting, fileName))
+                val meta = inspectBaseApkMetadata(outApk, fileName)
+                val baseComponent = BundleComponent(
+                    id = "apk_base",
+                    file = outApk,
+                    type = BundleComponentType.BASE,
+                    displayName = "base.apk",
+                    subLabel = meta.packageName,
+                    sizeBytes = outApk.length(),
+                    required = true,
+                    defaultSelected = true
+                )
+
+                return@withContext Result.success(
+                    StagedPackage(
+                        stagingDir = tempDir,
+                        components = listOf(baseComponent),
+                        detectedAbi = null,
+                        appLabel = meta.appLabel,
+                        packageName = meta.packageName,
+                        versionName = meta.versionName,
+                        versionCode = meta.versionCode,
+                        installedVersionName = meta.installedVersionName,
+                        installedVersionCode = meta.installedVersionCode,
+                        relation = meta.relation,
+                        appIcon = meta.appIcon
+                    )
+                )
             }
 
-            if (apkFiles.isEmpty()) {
+            onStatus(getString(R.string.prog_extracting, fileName))
+            val extracted = extractArchiveContents(uri, tempDir)
+            val allApks = extracted.first
+            val allObbs = extracted.second
+
+            if (allApks.isEmpty()) {
                 throw IllegalStateException(getString(R.string.err_no_valid_apk))
             }
 
             onStatus(getString(R.string.prog_inspecting, fileName))
-            val baseApk = apkFiles.firstOrNull {
-                !it.name.startsWith("split_") && !it.name.startsWith("config.")
-            } ?: apkFiles.first()
+            val baseSplitRegex = Regex("""(?i)^base-[a-z0-9_-]+\.apk$""")
+            val baseApk = allApks.firstOrNull {
+                !it.name.startsWith("split_", ignoreCase = true) &&
+                        !it.name.startsWith("config.", ignoreCase = true) &&
+                        !baseSplitRegex.matches(it.name)
+            } ?: allApks.first()
 
-            @Suppress("DEPRECATION")
-            val archiveInfo = packageManager.getPackageArchiveInfo(baseApk.absolutePath, 0)
-            val pkgName = archiveInfo?.packageName ?: fileName.substringBeforeLast('.')
-            val archiveVersionName = archiveInfo?.versionName ?: "1.0"
-            val archiveVersionCode = if (archiveInfo != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archiveInfo.longVersionCode
-                else @Suppress("DEPRECATION") archiveInfo.versionCode.toLong()
-            } else 0L
+            val meta = inspectBaseApkMetadata(baseApk, fileName)
 
-            var appLabel = pkgName
-            var appIcon: ImageBitmap? = null
-            archiveInfo?.applicationInfo?.let { appInfo ->
-                appInfo.sourceDir = baseApk.absolutePath
-                appInfo.publicSourceDir = baseApk.absolutePath
-                appLabel = appInfo.loadLabel(packageManager)?.toString()?.takeIf { it.isNotBlank() } ?: pkgName
-                appIcon = runCatching { drawableToImageBitmap(appInfo.loadIcon(packageManager)) }.getOrNull()
+            val knownAbis = setOf("arm64_v8a", "armeabi_v7a", "armeabi", "x86_64", "x86", "mips", "mips64")
+            val knownDensities = setOf("ldpi", "mdpi", "tvdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi", "nodpi", "anydpi")
+            val supportedAbis = Build.SUPPORTED_ABIS.map { it.lowercase().replace("-", "_") }
+
+            val splitQualifiers = allApks.associateWith { file ->
+                if (file == baseApk) null else extractSplitQualifier(file.name)
             }
 
-            val installedInfo = runCatching {
-                packageManager.getPackageInfo(pkgName, 0)
-            }.getOrNull()
+            val availableAbis = splitQualifiers.values.mapNotNull { q ->
+                val norm = q?.lowercase()?.replace("-", "_")
+                if (norm != null && norm in knownAbis) norm else null
+            }.toSet()
 
-            val installedVersionName = installedInfo?.versionName
-            val installedVersionCode = installedInfo?.let {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) it.longVersionCode
-                else @Suppress("DEPRECATION") it.versionCode.toLong()
+            val targetAbi = supportedAbis.firstOrNull { it in availableAbis }
+            if (availableAbis.isNotEmpty() && targetAbi == null) {
+                throw IllegalStateException(
+                    getString(R.string.err_unsupported_abi, availableAbis.toString(), supportedAbis.toString())
+                )
             }
 
-            val relation = when {
-                installedVersionCode == null -> InstallRelation.NEW_INSTALL
-                archiveVersionCode > installedVersionCode -> InstallRelation.UPDATE
-                archiveVersionCode < installedVersionCode -> InstallRelation.DOWNGRADE
-                else -> InstallRelation.REINSTALL
+            val preferredLangCodes = getPreferredUserLanguages()
+            val targetDensityBucket = detectDeviceDensityBucket()
+
+            val densityQualifiersInBundle = splitQualifiers.values.mapNotNull { q ->
+                val lower = q?.lowercase()
+                if (lower != null && lower in knownDensities && lower != "nodpi" && lower != "anydpi") lower else null
+            }.toSet()
+            val densityOrder = listOf("xxxhdpi", "xxhdpi", "xhdpi", "hdpi", "tvdpi", "mdpi", "ldpi")
+            val fallbackDensity = if (targetDensityBucket in densityQualifiersInBundle) {
+                targetDensityBucket
+            } else {
+                densityOrder.firstOrNull { it in densityQualifiersInBundle }
             }
 
-            val totalBytes = apkFiles.sumOf { it.length() } + obbFiles.sumOf { it.length() }
+            val components = mutableListOf<BundleComponent>()
+            components.add(
+                BundleComponent(
+                    id = "apk_0_${baseApk.name}",
+                    file = baseApk,
+                    type = BundleComponentType.BASE,
+                    displayName = baseApk.name,
+                    subLabel = meta.packageName,
+                    sizeBytes = baseApk.length(),
+                    required = true,
+                    defaultSelected = true
+                )
+            )
+
+            allApks.forEachIndexed { idx, file ->
+                if (file == baseApk) return@forEachIndexed
+                val qualifier = splitQualifiers[file]
+                val normalizedAbi = qualifier?.lowercase()?.replace("-", "_")
+                val lowerQualifier = qualifier?.lowercase()
+
+                when {
+                    normalizedAbi != null && normalizedAbi in knownAbis -> {
+                        if (normalizedAbi == targetAbi) {
+                            components.add(
+                                BundleComponent(
+                                    id = "apk_${idx + 1}_${file.name}",
+                                    file = file,
+                                    type = BundleComponentType.ARCHITECTURE,
+                                    displayName = qualifier.replace('_', '-'),
+                                    subLabel = file.name,
+                                    sizeBytes = file.length(),
+                                    required = true,
+                                    defaultSelected = true
+                                )
+                            )
+                        } else {
+                            file.delete()
+                        }
+                    }
+                    lowerQualifier != null && lowerQualifier in knownDensities -> {
+                        val isRecommendedDensity = lowerQualifier == "nodpi" ||
+                                lowerQualifier == "anydpi" ||
+                                lowerQualifier == fallbackDensity
+                        components.add(
+                            BundleComponent(
+                                id = "apk_${idx + 1}_${file.name}",
+                                file = file,
+                                type = BundleComponentType.DENSITY,
+                                displayName = qualifier.uppercase(Locale.ROOT),
+                                subLabel = file.name,
+                                sizeBytes = file.length(),
+                                required = false,
+                                defaultSelected = isRecommendedDensity
+                            )
+                        )
+                    }
+                    qualifier != null && isLanguageQualifier(qualifier) -> {
+                        val bcpTag = normalizeLanguageTag(qualifier)
+                        val locale = Locale.forLanguageTag(bcpTag)
+                        val langTitle = locale.getDisplayName(Locale.getDefault())
+                            .replaceFirstChar { ch ->
+                                if (ch.isLowerCase()) ch.titlecase(Locale.getDefault()) else ch.toString()
+                            }
+                        val isUserLang = locale.language.lowercase() in preferredLangCodes
+                        components.add(
+                            BundleComponent(
+                                id = "apk_${idx + 1}_${file.name}",
+                                file = file,
+                                type = BundleComponentType.LANGUAGE,
+                                displayName = langTitle,
+                                subLabel = "$bcpTag • ${file.name}",
+                                sizeBytes = file.length(),
+                                required = false,
+                                defaultSelected = isUserLang
+                            )
+                        )
+                    }
+                    else -> {
+                        components.add(
+                            BundleComponent(
+                                id = "apk_${idx + 1}_${file.name}",
+                                file = file,
+                                type = BundleComponentType.FEATURE,
+                                displayName = file.name,
+                                subLabel = "Split APK",
+                                sizeBytes = file.length(),
+                                required = false,
+                                defaultSelected = true
+                            )
+                        )
+                    }
+                }
+            }
+
+            val languageComponents = components.filter { it.type == BundleComponentType.LANGUAGE }
+            if (languageComponents.isNotEmpty() && languageComponents.none { it.defaultSelected }) {
+                val englishIdx = components.indexOfFirst {
+                    it.type == BundleComponentType.LANGUAGE &&
+                            it.subLabel.startsWith("en", ignoreCase = true)
+                }
+                val fallbackIdx = if (englishIdx >= 0) englishIdx else components.indexOfFirst {
+                    it.type == BundleComponentType.LANGUAGE
+                }
+                if (fallbackIdx >= 0) {
+                    components[fallbackIdx] = components[fallbackIdx].copy(defaultSelected = true)
+                }
+            }
+
+            allObbs.forEachIndexed { idx, obb ->
+                components.add(
+                    BundleComponent(
+                        id = "obb_${idx}_${obb.name}",
+                        file = obb,
+                        type = BundleComponentType.OBB,
+                        displayName = obb.name,
+                        subLabel = "Android/obb/${meta.packageName}",
+                        sizeBytes = obb.length(),
+                        required = false,
+                        defaultSelected = true
+                    )
+                )
+            }
 
             Result.success(
                 StagedPackage(
                     stagingDir = tempDir,
-                    apkFiles = apkFiles,
-                    obbFiles = obbFiles,
-                    appLabel = appLabel,
-                    packageName = pkgName,
-                    versionName = archiveVersionName,
-                    versionCode = archiveVersionCode,
-                    installedVersionName = installedVersionName,
-                    installedVersionCode = installedVersionCode,
-                    relation = relation,
-                    totalBytes = totalBytes,
-                    appIcon = appIcon
+                    components = components,
+                    detectedAbi = targetAbi?.replace('_', '-'),
+                    appLabel = meta.appLabel,
+                    packageName = meta.packageName,
+                    versionName = meta.versionName,
+                    versionCode = meta.versionCode,
+                    installedVersionName = meta.installedVersionName,
+                    installedVersionCode = meta.installedVersionCode,
+                    relation = meta.relation,
+                    appIcon = meta.appIcon
                 )
             )
         } catch (e: Throwable) {
@@ -626,9 +790,117 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private data class ArchiveMetadata(
+        val appLabel: String,
+        val packageName: String,
+        val versionName: String,
+        val versionCode: Long,
+        val installedVersionName: String?,
+        val installedVersionCode: Long?,
+        val relation: InstallRelation,
+        val appIcon: ImageBitmap?
+    )
+
+    private fun inspectBaseApkMetadata(baseApk: File, fallbackName: String): ArchiveMetadata {
+        @Suppress("DEPRECATION")
+        val archiveInfo = packageManager.getPackageArchiveInfo(baseApk.absolutePath, 0)
+        val pkgName = archiveInfo?.packageName ?: fallbackName.substringBeforeLast('.')
+        val archiveVersionName = archiveInfo?.versionName ?: "1.0"
+        val archiveVersionCode = if (archiveInfo != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archiveInfo.longVersionCode
+            else @Suppress("DEPRECATION") archiveInfo.versionCode.toLong()
+        } else 0L
+
+        var appLabel = pkgName
+        var appIcon: ImageBitmap? = null
+        archiveInfo?.applicationInfo?.let { appInfo ->
+            appInfo.sourceDir = baseApk.absolutePath
+            appInfo.publicSourceDir = baseApk.absolutePath
+            appLabel = appInfo.loadLabel(packageManager)?.toString()?.takeIf { it.isNotBlank() } ?: pkgName
+            appIcon = runCatching { drawableToImageBitmap(appInfo.loadIcon(packageManager)) }.getOrNull()
+        }
+
+        val installedInfo = runCatching {
+            packageManager.getPackageInfo(pkgName, 0)
+        }.getOrNull()
+
+        val installedVersionName = installedInfo?.versionName
+        val installedVersionCode = installedInfo?.let {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) it.longVersionCode
+            else @Suppress("DEPRECATION") it.versionCode.toLong()
+        }
+
+        val relation = when {
+            installedVersionCode == null -> InstallRelation.NEW_INSTALL
+            archiveVersionCode > installedVersionCode -> InstallRelation.UPDATE
+            archiveVersionCode < installedVersionCode -> InstallRelation.DOWNGRADE
+            else -> InstallRelation.REINSTALL
+        }
+
+        return ArchiveMetadata(
+            appLabel = appLabel,
+            packageName = pkgName,
+            versionName = archiveVersionName,
+            versionCode = archiveVersionCode,
+            installedVersionName = installedVersionName,
+            installedVersionCode = installedVersionCode,
+            relation = relation,
+            appIcon = appIcon
+        )
+    }
+
+    private fun extractSplitQualifier(fileName: String): String? {
+        val configMatch = Regex("""(?i)(?:^|[._-])config[._-]([a-z0-9_-]+)\.apk$""").find(fileName)
+        if (configMatch != null) return configMatch.groupValues[1]
+        val baseMatch = Regex("""(?i)^base-([a-z0-9_-]+)\.apk$""").find(fileName)
+        if (baseMatch != null) return baseMatch.groupValues[1]
+        return null
+    }
+
+    private fun normalizeLanguageTag(qualifier: String): String {
+        return qualifier.replace(Regex("""(?i)[_-]r([a-z]{2})$"""), "-$1")
+    }
+
+    private fun isLanguageQualifier(qualifier: String): Boolean {
+        val bcp = normalizeLanguageTag(qualifier)
+        val primary = bcp.substringBefore('-')
+        if (!primary.matches(Regex("""^[a-zA-Z]{2,3}$"""))) return false
+        val locale = Locale.forLanguageTag(bcp)
+        val display = locale.displayLanguage
+        return locale.language.isNotEmpty() &&
+                display.isNotBlank() &&
+                !display.equals(bcp, ignoreCase = true) &&
+                !display.equals(primary, ignoreCase = true)
+    }
+
+    private fun getPreferredUserLanguages(): Set<String> {
+        val codes = mutableSetOf<String>()
+        codes.add(Locale.getDefault().language.lowercase())
+        val sysLocales = LocaleList.getDefault()
+        for (i in 0 until sysLocales.size()) {
+            val lang = sysLocales.get(i)?.language?.lowercase()
+            if (!lang.isNullOrBlank()) codes.add(lang)
+        }
+        return codes
+    }
+
+    private fun detectDeviceDensityBucket(): String {
+        val dpi = resources.displayMetrics.densityDpi
+        return when {
+            dpi <= DisplayMetrics.DENSITY_LOW -> "ldpi"
+            dpi <= DisplayMetrics.DENSITY_MEDIUM -> "mdpi"
+            dpi <= DisplayMetrics.DENSITY_TV -> "tvdpi"
+            dpi <= DisplayMetrics.DENSITY_HIGH -> "hdpi"
+            dpi <= DisplayMetrics.DENSITY_XHIGH -> "xhdpi"
+            dpi <= DisplayMetrics.DENSITY_XXHIGH -> "xxhdpi"
+            else -> "xxxhdpi"
+        }
+    }
+
     private suspend fun installStagedPackage(
         staged: StagedPackage,
         prefs: AppPreferences,
+        selectedIds: Set<String>?,
         onProgress: (String, Float?) -> Unit
     ): Result<InstallOutcome> = withContext(Dispatchers.IO) {
         val service = installService
@@ -636,6 +908,12 @@ class MainActivity : ComponentActivity() {
                 staged.stagingDir.deleteRecursively()
                 return@withContext Result.failure(IllegalStateException(getString(R.string.err_shizuku_disconnected)))
             }
+
+        val activeComponents = staged.components.filter { comp ->
+            comp.required || if (selectedIds != null) comp.id in selectedIds else comp.defaultSelected
+        }
+        val apkFiles = activeComponents.filter { it.type != BundleComponentType.OBB }.map { it.file }
+        val obbFiles = activeComponents.filter { it.type == BundleComponentType.OBB }.map { it.file }
 
         var sessionId = -1
         try {
@@ -650,13 +928,13 @@ class MainActivity : ComponentActivity() {
                 return@withContext Result.failure(IllegalStateException(getString(R.string.err_create_session)))
             }
 
-            val totalSteps = staged.apkFiles.size + staged.obbFiles.size
+            val totalSteps = apkFiles.size + obbFiles.size
             var completedSteps = 0
 
-            staged.apkFiles.forEachIndexed { index, apk ->
+            apkFiles.forEachIndexed { index, apk ->
                 val progress = 0.15f + (0.75f * (completedSteps.toFloat() / totalSteps.coerceAtLeast(1)))
                 onProgress(
-                    getString(R.string.prog_installing_part, index + 1, staged.apkFiles.size, apk.name),
+                    getString(R.string.prog_installing_part, index + 1, apkFiles.size, apk.name),
                     progress
                 )
 
@@ -670,10 +948,10 @@ class MainActivity : ComponentActivity() {
                 completedSteps++
             }
 
-            staged.obbFiles.forEachIndexed { index, obb ->
+            obbFiles.forEachIndexed { index, obb ->
                 val progress = 0.15f + (0.75f * (completedSteps.toFloat() / totalSteps.coerceAtLeast(1)))
                 onProgress(
-                    getString(R.string.prog_copying_obb, index + 1, staged.obbFiles.size, obb.name),
+                    getString(R.string.prog_copying_obb, index + 1, obbFiles.size, obb.name),
                     progress
                 )
 
@@ -744,9 +1022,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractArchiveContents(uri: Uri, tempDir: File): Pair<List<File>, List<File>> {
-        val abiRegex = Regex("""(^|[._-])(arm64_v8a|armeabi_v7a|x86_64|armeabi|x86)(?=[._-]|$)""")
-        val supportedAbis = Build.SUPPORTED_ABIS.map { it.lowercase().replace("-", "_") }
-
         val archiveFile = File(tempDir, "source_archive.zip")
         contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(archiveFile).use { output -> input.copyTo(output) }
@@ -794,25 +1069,7 @@ class MainActivity : ComponentActivity() {
             archiveFile.delete()
         }
 
-        val availableAbis = allApks.mapNotNull { file ->
-            val normalized = file.name.lowercase().replace("-", "_")
-            abiRegex.find(normalized)?.groupValues?.get(2)
-        }.toSet()
-
-        val targetAbi = supportedAbis.firstOrNull { it in availableAbis }
-        if (availableAbis.isNotEmpty() && targetAbi == null) {
-            throw IllegalStateException(
-                getString(R.string.err_unsupported_abi, availableAbis.toString(), supportedAbis.toString())
-            )
-        }
-
-        val filteredApks = allApks.filter { file ->
-            val normalized = file.name.lowercase().replace("-", "_")
-            val entryAbi = abiRegex.find(normalized)?.groupValues?.get(2)
-            entryAbi == null || entryAbi == targetAbi
-        }
-
-        return Pair(filteredApks, allObbs)
+        return Pair(allApks, allObbs)
     }
 
     private fun getFileName(uri: Uri): String {
@@ -960,7 +1217,7 @@ fun PlayMaskScreen(
     onConsumeIncomingFile: () -> Unit,
     onRequestShizuku: () -> Unit,
     onPreparePackage: suspend (Uri, (String) -> Unit) -> Result<StagedPackage>,
-    onCommitStaged: suspend (StagedPackage, AppPreferences, (String, Float?) -> Unit) -> Result<InstallOutcome>,
+    onCommitStaged: suspend (StagedPackage, AppPreferences, Set<String>?, (String, Float?) -> Unit) -> Result<InstallOutcome>,
     onCheckOta: suspend () -> Result<OtaReleaseInfo?>,
     onDownloadAndInstallOta: suspend (OtaReleaseInfo, (String, Float?) -> Unit) -> Result<Unit>,
     onLaunchApp: (String) -> Unit,
@@ -1002,12 +1259,16 @@ fun PlayMaskScreen(
         }
     }
 
-    fun executeCommit(staged: StagedPackage, overridePrefs: AppPreferences = prefs) {
+    fun executeCommit(
+        staged: StagedPackage,
+        overridePrefs: AppPreferences = prefs,
+        selectedIds: Set<String>? = null
+    ) {
         isInstalling = true
         lastInstallFailed = false
         progressValue = null
         scope.launch {
-            val res = onCommitStaged(staged, overridePrefs) { msg, prog ->
+            val res = onCommitStaged(staged, overridePrefs, selectedIds) { msg, prog ->
                 statusText = msg
                 progressValue = prog
             }
@@ -1048,7 +1309,7 @@ fun PlayMaskScreen(
             }
             prepRes.onSuccess { staged ->
                 if (skipPreview) {
-                    executeCommit(staged, prefs)
+                    executeCommit(staged, prefs, selectedIds = null)
                 } else {
                     isInstalling = false
                     statusText = idleStatus
@@ -1352,7 +1613,7 @@ fun PlayMaskScreen(
                 staged.stagingDir.deleteRecursively()
                 stagedPreview = null
             },
-            onConfirmInstall = { enableDowngradeNow ->
+            onConfirmInstall = { enableDowngradeNow, selectedIds ->
                 val effectivePrefs = if (enableDowngradeNow && !prefs.allowDowngrade) {
                     val updated = prefs.copy(allowDowngrade = true)
                     onUpdatePrefs(updated)
@@ -1361,7 +1622,7 @@ fun PlayMaskScreen(
                     prefs
                 }
                 stagedPreview = null
-                executeCommit(staged, effectivePrefs)
+                executeCommit(staged, effectivePrefs, selectedIds)
             }
         )
     }
@@ -1643,15 +1904,47 @@ fun PackagePreviewBottomSheet(
     allowDowngrade: Boolean,
     onToggleDowngrade: (Boolean) -> Unit,
     onDismiss: () -> Unit,
-    onConfirmInstall: (Boolean) -> Unit
+    onConfirmInstall: (Boolean, Set<String>) -> Unit
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val formattedSize = remember(staged.totalBytes) {
-        Formatter.formatShortFileSize(context, staged.totalBytes)
+
+    var selectedIds by remember(staged) {
+        mutableStateOf(
+            staged.components
+                .filter { it.defaultSelected || it.required }
+                .map { it.id }
+                .toSet()
+        )
     }
+
+    val selectedComponents = remember(staged, selectedIds) {
+        staged.components.filter { it.required || it.id in selectedIds }
+    }
+    val selectedTotalBytes = remember(selectedComponents) {
+        selectedComponents.sumOf { it.sizeBytes }
+    }
+    val selectedApkCount = remember(selectedComponents) {
+        selectedComponents.count { it.type != BundleComponentType.OBB }
+    }
+    val selectedObbCount = remember(selectedComponents) {
+        selectedComponents.count { it.type == BundleComponentType.OBB }
+    }
+    val formattedSize = remember(selectedTotalBytes) {
+        Formatter.formatShortFileSize(context, selectedTotalBytes)
+    }
+
     var autoEnableDowngrade by remember(staged) {
         mutableStateOf(staged.relation == InstallRelation.DOWNGRADE && !allowDowngrade)
+    }
+
+    fun toggleComponent(comp: BundleComponent) {
+        if (comp.required) return
+        selectedIds = if (comp.id in selectedIds) {
+            selectedIds - comp.id
+        } else {
+            selectedIds + comp.id
+        }
     }
 
     ModalBottomSheet(
@@ -1662,6 +1955,7 @@ fun PackagePreviewBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -1711,7 +2005,7 @@ fun PackagePreviewBottomSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = stringResource(R.string.preview_details, formattedSize, staged.apkFiles.size),
+                        text = stringResource(R.string.preview_details, formattedSize, selectedApkCount),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -1773,7 +2067,7 @@ fun PackagePreviewBottomSheet(
                 }
             }
 
-            if (staged.obbFiles.isNotEmpty()) {
+            if (selectedObbCount > 0) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -1790,10 +2084,163 @@ fun PackagePreviewBottomSheet(
                             tint = MaterialTheme.colorScheme.onTertiaryContainer
                         )
                         Text(
-                            text = stringResource(R.string.preview_obb_included, staged.obbFiles.size),
+                            text = stringResource(R.string.preview_obb_included, selectedObbCount),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onTertiaryContainer
                         )
+                    }
+                }
+            }
+
+            if (staged.components.size > 1) {
+                val baseAndArchItems = remember(staged) {
+                    staged.components.filter {
+                        it.type == BundleComponentType.BASE || it.type == BundleComponentType.ARCHITECTURE
+                    }
+                }
+                val languageItems = remember(staged) {
+                    staged.components.filter { it.type == BundleComponentType.LANGUAGE }
+                }
+                val obbItems = remember(staged) {
+                    staged.components.filter { it.type == BundleComponentType.OBB }
+                }
+                val extraItems = remember(staged) {
+                    staged.components.filter {
+                        it.type == BundleComponentType.DENSITY || it.type == BundleComponentType.FEATURE
+                    }
+                }
+
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.bundle_contents_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.bundle_selected_summary,
+                                        selectedComponents.size,
+                                        staged.components.size
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        selectedIds = staged.components
+                                            .filter { it.defaultSelected || it.required }
+                                            .map { it.id }
+                                            .toSet()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.bundle_select_recommended),
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        selectedIds = staged.components.map { it.id }.toSet()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.bundle_select_all),
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        Text(
+                            text = stringResource(R.string.bundle_base_arch_group),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        baseAndArchItems.forEach { item ->
+                            BundleComponentRow(
+                                item = item,
+                                checked = true,
+                                onToggle = {}
+                            )
+                        }
+
+                        if (languageItems.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                            val selLangCount = languageItems.count { it.id in selectedIds }
+                            Text(
+                                text = "${stringResource(R.string.bundle_languages_group)} ($selLangCount/${languageItems.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            languageItems.forEach { item ->
+                                BundleComponentRow(
+                                    item = item,
+                                    checked = item.id in selectedIds,
+                                    onToggle = { toggleComponent(item) }
+                                )
+                            }
+                        }
+
+                        if (obbItems.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                            val selObbCount = obbItems.count { it.id in selectedIds }
+                            Text(
+                                text = "${stringResource(R.string.bundle_obb_group)} ($selObbCount/${obbItems.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            obbItems.forEach { item ->
+                                BundleComponentRow(
+                                    item = item,
+                                    checked = item.id in selectedIds,
+                                    onToggle = { toggleComponent(item) }
+                                )
+                            }
+                        }
+
+                        if (extraItems.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                            val selExtraCount = extraItems.count { it.id in selectedIds }
+                            Text(
+                                text = "${stringResource(R.string.bundle_other_splits_group)} ($selExtraCount/${extraItems.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            extraItems.forEach { item ->
+                                BundleComponentRow(
+                                    item = item,
+                                    checked = item.id in selectedIds,
+                                    onToggle = { toggleComponent(item) }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1836,7 +2283,7 @@ fun PackagePreviewBottomSheet(
                     Text(stringResource(R.string.cancel))
                 }
                 Button(
-                    onClick = { onConfirmInstall(autoEnableDowngrade) },
+                    onClick = { onConfirmInstall(autoEnableDowngrade, selectedIds) },
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .weight(1f)
@@ -1846,6 +2293,63 @@ fun PackagePreviewBottomSheet(
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.install_btn))
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun BundleComponentRow(
+    item: BundleComponent,
+    checked: Boolean,
+    onToggle: () -> Unit
+) {
+    val context = LocalContext.current
+    val sizeText = remember(item.sizeBytes) {
+        Formatter.formatShortFileSize(context, item.sizeBytes)
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = !item.required, onClick = onToggle)
+            .padding(vertical = 4.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = null,
+            enabled = !item.required
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${item.subLabel} • $sizeText",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (item.required) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer
+            ) {
+                Text(
+                    text = stringResource(R.string.bundle_required_tag),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
             }
         }
     }

@@ -10,7 +10,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=for-the-badge&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![Shizuku](https://img.shields.io/badge/Powered%20by-Shizuku%20%2F%20Sui-009688?style=for-the-badge)](https://shizuku.rikka.app/)
-[![GitHub Release](https://img.shields.io/github/v/release/Nyno3D/PlayMask?style=for-the-badge&color=blue)](https://github.com/Nyno3D/PlayMask/releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.0-blue?style=for-the-badge&logo=github)](https://github.com/Nyno3D/PlayMask/releases)
 
 [Features](#-features) • [Requirements](#-requirements) • [How It Works](#-how-it-works) • [Installation](#-installation) • [Credits](#-credits)
 
@@ -29,9 +29,10 @@ Many Android apps and games check their installation source (`getInstallSourceIn
 ## ✨ Features
 
 - 🎭 **Play Store Origin Spoofing** — Registers `com.android.vending` as the installer package for any sideloaded app.
-- 📦 **Multi-Format Support (`.apk`, `.xapk`, `.apkm`)** — Extracts split APKs using Central Directory parsing (`ZipFile`) and automatically selects only the splits matching your device's CPU architecture (`arm64-v8a`, etc.).
+- 📦 **Multi-Format Support (`.apk`, `.xapk`, `.apkm`)** — Extracts split APKs using Central Directory parsing (`ZipFile`) and automatically matches your device's CPU architecture (`arm64-v8a`, etc.).
+- 🧩 **Granular Bundle Component Selector** — Pick exactly which language splits, `.obb` data files, and screen density splits to install from `.xapk`/`.apkm` bundles while keeping required base and architecture splits locked.
 - 🎮 **Automatic `.obb` Data Installation** — Detects `.obb` expansion files bundled inside `.xapk` game archives and deploys them directly to `/storage/emulated/0/Android/obb/<package>/`.
-- 🔍 **Pre-Install Package Preview** — Displays a Material 3 bottom sheet with the app icon, label, package name, total size, split/OBB count, and version diff (`v1.4.0 → v1.4.2`), automatically flagging **Updates**, **Reinstalls**, or **Downgrades**.
+- 🔍 **Pre-Install Package Preview** — Displays a Material 3 bottom sheet with the app icon, label, package name, dynamic total size, and version diff (`v1.4.0 → v1.4.2`), automatically flagging **Updates**, **Reinstalls**, or **Downgrades**.
 - ✅ **Post-Install Source Verification** — Queries `PackageManager.getInstallSourceInfo()` immediately after installation to confirm `com.android.vending` is recorded by Android.
 - ⚙️ **Advanced `pm install` Flags** — Persistent toggles for:
     - **Allow Downgrade (`-d`)** — Install an older version over a newer one (with one-tap auto-enable when a downgrade is detected).
