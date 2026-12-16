@@ -1,6 +1,8 @@
 <resources>
     <string name="app_name">PlayMask</string>
     <string name="info_content_desc">Informazioni e crediti</string>
+    <string name="change_language">Cambia lingua</string>
+    <string name="system_default_language">Predefinita di sistema</string>
     <string name="shizuku_active">Shizuku / Sui attivo</string>
     <string name="shizuku_permission_required">Autorizzazione richiesta</string>
     <string name="shizuku_not_running">Shizuku non in esecuzione</string>
@@ -25,6 +27,20 @@
     <string name="opt_auto_open_with_sub">Salta la scheda di anteprima quando apri da un file manager</string>
     <string name="opt_amoled_title">Modalità AMOLED Pure Black</string>
     <string name="opt_amoled_sub">Usa sfondo nero assoluto (#000000) in tema scuro</string>
+    <string name="opt_auto_ota_title">Controllo automatico aggiornamenti OTA</string>
+    <string name="opt_auto_ota_sub">Verifica nuove versioni su GitHub Releases all\'avvio</string>
+    <string name="ota_check_btn">Controlla aggiornamenti OTA</string>
+    <string name="ota_checking">Controllo su GitHub Releases…</string>
+    <string name="ota_up_to_date">PlayMask è già aggiornato (v%1$s)</string>
+    <string name="ota_check_failed">Controllo non riuscito: %1$s</string>
+    <string name="ota_available_title">Aggiornamento disponibile</string>
+    <string name="ota_version_diff">v%1$s → v%2$s</string>
+    <string name="ota_no_changelog">Nessuna nota di rilascio disponibile.</string>
+    <string name="ota_update_now">Aggiorna ora</string>
+    <string name="ota_open_github">Apri su GitHub</string>
+    <string name="ota_later">Più tardi</string>
+    <string name="ota_downloading">Download aggiornamento… %1$d%%</string>
+    <string name="ota_installing">Installazione aggiornamento tramite Shizuku / Sui…</string>
     <string name="dialog_done_title">Installazione completata</string>
     <string name="dialog_done_msg_pkg">Pacchetto %1$s installato con successo.\nVuoi aprire l\'app adesso?</string>
     <string name="dialog_done_msg_generic">App installata con successo.</string>

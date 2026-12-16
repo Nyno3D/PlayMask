@@ -1,10 +1,13 @@
 package com.nyno.playmask
 
+import android.app.Activity
+import android.app.LocaleManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Drawable
@@ -12,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.LocaleList
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.format.Formatter
@@ -26,12 +30,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -60,12 +63,16 @@ import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipFile
 
-private const val GITHUB_URL = "https://github.com/Nyno3D"
+private const val GITHUB_OWNER = "Nyno3D"
+private const val GITHUB_REPO = "PlayMask"
+private const val GITHUB_URL = "https://github.com/Nyno3D/PlayMask"
 private const val INSTAGRAM_URL = "https://instagram.com/nyno_3d"
 
 private const val PREFS_NAME = "playmask_prefs"
@@ -74,7 +81,21 @@ private const val KEY_BYPASS_LOW_SDK = "bypass_low_sdk"
 private const val KEY_GRANT_PERMS = "grant_perms"
 private const val KEY_AUTO_OPEN_WITH = "auto_open_with"
 private const val KEY_AMOLED_BLACK = "amoled_black"
+private const val KEY_AUTO_CHECK_OTA = "auto_check_ota"
+private const val KEY_APP_LOCALE = "app_locale_tag"
 private const val KEY_HISTORY = "install_history"
+
+data class LanguageOption(val tag: String, val nativeLabel: String)
+
+private val SUPPORTED_LANGUAGES = listOf(
+    LanguageOption("", ""),
+    LanguageOption("en-US", "English (US)"),
+    LanguageOption("it-IT", "Italiano (Italia)"),
+    LanguageOption("es-ES", "Español (España)"),
+    LanguageOption("fr-FR", "Français (France)"),
+    LanguageOption("de-DE", "Deutsch (Deutschland)"),
+    LanguageOption("pt-BR", "Português (Brasil)")
+)
 
 data class IncomingFile(val uri: Uri, val name: String)
 
@@ -83,7 +104,17 @@ data class AppPreferences(
     val bypassLowTargetSdk: Boolean = false,
     val grantAllPermissions: Boolean = false,
     val autoInstallOnOpenWith: Boolean = false,
-    val amoledBlack: Boolean = false
+    val amoledBlack: Boolean = false,
+    val autoCheckOta: Boolean = true
+)
+
+data class OtaReleaseInfo(
+    val tagName: String,
+    val versionName: String,
+    val changelog: String,
+    val htmlUrl: String,
+    val apkDownloadUrl: String?,
+    val apkSizeBytes: Long
 )
 
 enum class InstallRelation {
@@ -169,6 +200,21 @@ class MainActivity : ComponentActivity() {
         installService = null
     }
 
+    override fun attachBaseContext(newBase: Context) {
+        val savedTag = newBase.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_APP_LOCALE, "")
+            .orEmpty()
+        if (savedTag.isBlank()) {
+            super.attachBaseContext(newBase)
+        } else {
+            val locale = Locale.forLanguageTag(savedTag)
+            Locale.setDefault(locale)
+            val config = Configuration(newBase.resources.configuration)
+            config.setLocales(LocaleList(locale))
+            super.attachBaseContext(newBase.createConfigurationContext(config))
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -191,6 +237,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val prefs = remember { loadPreferences() }
             var currentPrefs by remember { mutableStateOf(prefs) }
+            var currentLocaleTag by remember { mutableStateOf(getSavedLocaleTag(this)) }
 
             MaterialYouTheme(amoledBlack = currentPrefs.amoledBlack) {
                 PlayMaskScreen(
@@ -199,6 +246,11 @@ class MainActivity : ComponentActivity() {
                     incomingFile = incomingFileState.value,
                     startupError = startupErrorState.value,
                     prefs = currentPrefs,
+                    currentLocaleTag = currentLocaleTag,
+                    onSelectLanguage = { newTag ->
+                        currentLocaleTag = newTag
+                        applyAppLanguage(this, newTag)
+                    },
                     onUpdatePrefs = { updated ->
                         currentPrefs = updated
                         savePreferences(updated)
@@ -208,6 +260,10 @@ class MainActivity : ComponentActivity() {
                     onPreparePackage = { uri, onStatus -> preparePackage(uri, onStatus) },
                     onCommitStaged = { staged, activePrefs, onProgress ->
                         installStagedPackage(staged, activePrefs, onProgress)
+                    },
+                    onCheckOta = { checkLatestGithubRelease() },
+                    onDownloadAndInstallOta = { release, onProgress ->
+                        downloadAndInstallOtaUpdate(release, onProgress)
                     },
                     onLaunchApp = { pkg ->
                         try {
@@ -256,7 +312,8 @@ class MainActivity : ComponentActivity() {
             bypassLowTargetSdk = sp.getBoolean(KEY_BYPASS_LOW_SDK, false),
             grantAllPermissions = sp.getBoolean(KEY_GRANT_PERMS, false),
             autoInstallOnOpenWith = sp.getBoolean(KEY_AUTO_OPEN_WITH, false),
-            amoledBlack = sp.getBoolean(KEY_AMOLED_BLACK, false)
+            amoledBlack = sp.getBoolean(KEY_AMOLED_BLACK, false),
+            autoCheckOta = sp.getBoolean(KEY_AUTO_CHECK_OTA, true)
         )
     }
 
@@ -267,6 +324,7 @@ class MainActivity : ComponentActivity() {
             .putBoolean(KEY_GRANT_PERMS, prefs.grantAllPermissions)
             .putBoolean(KEY_AUTO_OPEN_WITH, prefs.autoInstallOnOpenWith)
             .putBoolean(KEY_AMOLED_BLACK, prefs.amoledBlack)
+            .putBoolean(KEY_AUTO_CHECK_OTA, prefs.autoCheckOta)
             .apply()
     }
 
@@ -319,6 +377,156 @@ class MainActivity : ComponentActivity() {
             }
         } catch (e: Throwable) {
             startupErrorState.value = getString(R.string.err_bind_service, e.message ?: "")
+        }
+    }
+
+    private suspend fun checkLatestGithubRelease(): Result<OtaReleaseInfo?> = withContext(Dispatchers.IO) {
+        try {
+            val apiUrl = URL("https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest")
+            val conn = (apiUrl.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "PlayMask-Android-Updater")
+            }
+
+            val code = conn.responseCode
+            if (code == 404) {
+                return@withContext Result.success(null)
+            }
+            if (code !in 200..299) {
+                return@withContext Result.failure(IllegalStateException("HTTP $code"))
+            }
+
+            val bodyText = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(bodyText)
+
+            val tagName = json.optString("tag_name", "").trim()
+            val cleanRemoteVersion = tagName.removePrefix("v").removePrefix("V")
+            val changelog = json.optString("body", "").trim()
+            val htmlUrl = json.optString("html_url", "$GITHUB_URL/releases")
+
+            var apkUrl: String? = null
+            var apkSize = 0L
+            val assets = json.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.getJSONObject(i)
+                    val assetName = asset.optString("name", "")
+                    if (assetName.lowercase().endsWith(".apk")) {
+                        apkUrl = asset.optString("browser_download_url", "").takeIf { it.isNotBlank() }
+                        apkSize = asset.optLong("size", 0L)
+                        break
+                    }
+                }
+            }
+
+            val currentVersion = runCatching {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.0"
+            }.getOrDefault("1.0.0")
+
+            if (cleanRemoteVersion.isNotBlank() && isNewerVersion(cleanRemoteVersion, currentVersion)) {
+                Result.success(
+                    OtaReleaseInfo(
+                        tagName = tagName,
+                        versionName = cleanRemoteVersion,
+                        changelog = changelog,
+                        htmlUrl = htmlUrl,
+                        apkDownloadUrl = apkUrl,
+                        apkSizeBytes = apkSize
+                    )
+                )
+            } else {
+                Result.success(null)
+            }
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun downloadAndInstallOtaUpdate(
+        release: OtaReleaseInfo,
+        onProgress: (String, Float?) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val downloadUrl = release.apkDownloadUrl
+        val service = installService
+        if (downloadUrl.isNullOrBlank() || service == null) {
+            withContext(Dispatchers.Main) {
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.htmlUrl)))
+                }
+            }
+            return@withContext Result.success(Unit)
+        }
+
+        val otaFile = File(cacheDir, "playmask_ota_${System.currentTimeMillis()}.apk")
+        var sessionId = -1
+        try {
+            onProgress(getString(R.string.ota_downloading, 0), 0f)
+            val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15000
+                readTimeout = 30000
+                setRequestProperty("User-Agent", "PlayMask-Android-Updater")
+            }
+
+            val totalBytes = conn.contentLengthLong.takeIf { it > 0 } ?: release.apkSizeBytes
+            conn.inputStream.use { input ->
+                FileOutputStream(otaFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    var downloaded = 0L
+                    var lastPercent = -1
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        if (totalBytes > 0) {
+                            val pct = ((downloaded * 100) / totalBytes).toInt().coerceIn(0, 100)
+                            if (pct != lastPercent) {
+                                lastPercent = pct
+                                onProgress(
+                                    getString(R.string.ota_downloading, pct),
+                                    (downloaded.toFloat() / totalBytes).coerceIn(0f, 1f) * 0.8f
+                                )
+                            }
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            validateApkFile(otaFile)
+
+            onProgress(getString(R.string.ota_installing), 0.85f)
+            sessionId = service.createSession("com.android.vending", true, false, false)
+            if (sessionId < 0) {
+                throw IllegalStateException(getString(R.string.err_create_session))
+            }
+
+            val pfd = ParcelFileDescriptor.open(otaFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            val writeResult = pfd.use {
+                service.writeApk(sessionId, "base.apk", otaFile.length(), it)
+            }
+            if (!writeResult.startsWith("Success")) {
+                throw IllegalStateException(getString(R.string.err_write_apk, otaFile.name, writeResult))
+            }
+
+            onProgress(getString(R.string.prog_committing), 0.95f)
+            val commitResult = service.commitSession(sessionId)
+            if (!commitResult.startsWith("Success")) {
+                throw IllegalStateException(getString(R.string.err_commit_failed, commitResult))
+            }
+
+            Result.success(Unit)
+        } catch (e: Throwable) {
+            if (sessionId >= 0) {
+                try { service.abandonSession(sessionId) } catch (_: Throwable) {}
+            }
+            Result.failure(e)
+        } finally {
+            otaFile.delete()
         }
     }
 
@@ -621,6 +829,48 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun isNewerVersion(remote: String, current: String): Boolean {
+    val remoteParts = remote.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+    val currentParts = current.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
+    val maxLen = maxOf(remoteParts.size, currentParts.size)
+    for (i in 0 until maxLen) {
+        val r = remoteParts.getOrElse(i) { 0 }
+        val c = currentParts.getOrElse(i) { 0 }
+        if (r > c) return true
+        if (r < c) return false
+    }
+    return false
+}
+
+private fun getSavedLocaleTag(context: Context): String {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val sysLocales = context.getSystemService(LocaleManager::class.java)?.applicationLocales
+        if (sysLocales != null && !sysLocales.isEmpty) {
+            return sysLocales.toLanguageTags().substringBefore(',')
+        }
+    }
+    return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_APP_LOCALE, "")
+        .orEmpty()
+}
+
+private fun applyAppLanguage(activity: Activity, languageTag: String) {
+    activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_APP_LOCALE, languageTag)
+        .apply()
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val localeManager = activity.getSystemService(LocaleManager::class.java)
+        localeManager?.applicationLocales = if (languageTag.isBlank()) {
+            LocaleList.getEmptyLocaleList()
+        } else {
+            LocaleList.forLanguageTags(languageTag)
+        }
+    }
+    activity.recreate()
+}
+
 private fun drawableToImageBitmap(drawable: Drawable): ImageBitmap {
     val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 128
     val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 128
@@ -704,11 +954,15 @@ fun PlayMaskScreen(
     incomingFile: IncomingFile?,
     startupError: String?,
     prefs: AppPreferences,
+    currentLocaleTag: String,
+    onSelectLanguage: (String) -> Unit,
     onUpdatePrefs: (AppPreferences) -> Unit,
     onConsumeIncomingFile: () -> Unit,
     onRequestShizuku: () -> Unit,
     onPreparePackage: suspend (Uri, (String) -> Unit) -> Result<StagedPackage>,
     onCommitStaged: suspend (StagedPackage, AppPreferences, (String, Float?) -> Unit) -> Result<InstallOutcome>,
+    onCheckOta: suspend () -> Result<OtaReleaseInfo?>,
+    onDownloadAndInstallOta: suspend (OtaReleaseInfo, (String, Float?) -> Unit) -> Result<Unit>,
     onLaunchApp: (String) -> Unit,
     onUninstallApp: (String) -> Unit
 ) {
@@ -723,6 +977,11 @@ fun PlayMaskScreen(
     var completedOutcome by remember { mutableStateOf<InstallOutcome?>(null) }
     var stagedPreview by remember { mutableStateOf<StagedPackage?>(null) }
     var showCreditsDialog by remember { mutableStateOf(false) }
+    var showLanguageDialog by remember { mutableStateOf(false) }
+    var availableOtaRelease by remember { mutableStateOf<OtaReleaseInfo?>(null) }
+    var isUpdatingOta by remember { mutableStateOf(false) }
+    var otaProgressText by remember { mutableStateOf("") }
+    var otaProgressValue by remember { mutableStateOf<Float?>(null) }
     var lastAttemptedUri by remember { mutableStateOf<Uri?>(null) }
     var lastInstallFailed by remember { mutableStateOf(false) }
     var historyList by remember { mutableStateOf(loadHistory(context)) }
@@ -730,6 +989,16 @@ fun PlayMaskScreen(
     LaunchedEffect(startupError) {
         if (!startupError.isNullOrBlank()) {
             statusText = startupError
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (prefs.autoCheckOta) {
+            onCheckOta().onSuccess { release ->
+                if (release != null) {
+                    availableOtaRelease = release
+                }
+            }
         }
     }
 
@@ -816,13 +1085,21 @@ fun PlayMaskScreen(
     Scaffold(
         topBar = {
             LargeTopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = { showLanguageDialog = true }) {
+                        Icon(
+                            imageVector = AppIcons.Language,
+                            contentDescription = stringResource(R.string.change_language)
+                        )
+                    }
+                },
                 title = {
                     Text(stringResource(R.string.app_name), fontWeight = FontWeight.Bold)
                 },
                 actions = {
                     IconButton(onClick = { showCreditsDialog = true }) {
                         Icon(
-                            imageVector = Icons.Rounded.Info,
+                            imageVector = AppIcons.Info,
                             contentDescription = stringResource(R.string.info_content_desc)
                         )
                     }
@@ -854,7 +1131,7 @@ fun PlayMaskScreen(
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     Icon(
-                        imageVector = if (shizukuReady) Icons.Rounded.Verified else Icons.Rounded.Warning,
+                        imageVector = if (shizukuReady) AppIcons.Verified else AppIcons.Warning,
                         contentDescription = null,
                         tint = if (shizukuReady)
                             MaterialTheme.colorScheme.onSecondaryContainer
@@ -901,7 +1178,7 @@ fun PlayMaskScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.InstallMobile,
+                        imageVector = AppIcons.InstallMobile,
                         contentDescription = null,
                         modifier = Modifier.size(56.dp),
                         tint = MaterialTheme.colorScheme.primary
@@ -928,7 +1205,7 @@ fun PlayMaskScreen(
                             .fillMaxWidth()
                             .height(54.dp)
                     ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                        Icon(AppIcons.FolderOpen, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.select_file_btn))
                     }
@@ -941,7 +1218,7 @@ fun PlayMaskScreen(
                                 .fillMaxWidth()
                                 .height(48.dp)
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null)
+                            Icon(AppIcons.Refresh, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(stringResource(R.string.retry_same_file_btn))
                         }
@@ -1004,6 +1281,14 @@ fun PlayMaskScreen(
                         checked = prefs.amoledBlack,
                         enabled = true,
                         onCheckedChange = { onUpdatePrefs(prefs.copy(amoledBlack = it)) }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    FlagSwitchRow(
+                        title = stringResource(R.string.opt_auto_ota_title),
+                        subtitle = stringResource(R.string.opt_auto_ota_sub),
+                        checked = prefs.autoCheckOta,
+                        enabled = true,
+                        onCheckedChange = { onUpdatePrefs(prefs.copy(autoCheckOta = it)) }
                     )
                 }
             }
@@ -1081,8 +1366,56 @@ fun PlayMaskScreen(
         )
     }
 
+    if (showLanguageDialog) {
+        LanguagePickerDialog(
+            currentTag = currentLocaleTag,
+            onDismiss = { showLanguageDialog = false },
+            onSelect = { tag ->
+                showLanguageDialog = false
+                onSelectLanguage(tag)
+            }
+        )
+    }
+
     if (showCreditsDialog) {
-        CreditsDialog(onDismiss = { showCreditsDialog = false })
+        CreditsDialog(
+            onCheckOta = onCheckOta,
+            onUpdateFound = { release ->
+                showCreditsDialog = false
+                availableOtaRelease = release
+            },
+            onDismiss = { showCreditsDialog = false }
+        )
+    }
+
+    availableOtaRelease?.let { release ->
+        OtaUpdateDialog(
+            release = release,
+            shizukuReady = shizukuReady,
+            isUpdating = isUpdatingOta,
+            progressText = otaProgressText,
+            progressValue = otaProgressValue,
+            onDismiss = {
+                if (!isUpdatingOta) availableOtaRelease = null
+            },
+            onStartUpdate = {
+                if (isUpdatingOta) return@OtaUpdateDialog
+                isUpdatingOta = true
+                otaProgressValue = null
+                scope.launch {
+                    val res = onDownloadAndInstallOta(release) { msg, prog ->
+                        otaProgressText = msg
+                        otaProgressValue = prog
+                    }
+                    isUpdatingOta = false
+                    res.onSuccess {
+                        availableOtaRelease = null
+                    }.onFailure { err ->
+                        otaProgressText = context.getString(R.string.status_error, err.message ?: "")
+                    }
+                }
+            }
+        )
     }
 
     completedOutcome?.let { outcome ->
@@ -1092,7 +1425,7 @@ fun PlayMaskScreen(
 
         AlertDialog(
             onDismissRequest = { completedOutcome = null },
-            icon = { Icon(Icons.Rounded.CheckCircle, contentDescription = null) },
+            icon = { Icon(AppIcons.CheckCircle, contentDescription = null) },
             title = { Text(stringResource(R.string.dialog_done_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1114,7 +1447,7 @@ fun PlayMaskScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (isPlayStore) Icons.Rounded.Verified else Icons.Rounded.Info,
+                                    imageVector = if (isPlayStore) AppIcons.Verified else AppIcons.Info,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp),
                                     tint = if (isPlayStore)
@@ -1152,6 +1485,155 @@ fun PlayMaskScreen(
             }
         )
     }
+}
+
+@Composable
+fun LanguagePickerDialog(
+    currentTag: String,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit
+) {
+    val systemDefaultText = stringResource(R.string.system_default_language)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(AppIcons.Language, contentDescription = null) },
+        title = { Text(stringResource(R.string.change_language)) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                SUPPORTED_LANGUAGES.forEach { option ->
+                    val isSelected = if (option.tag.isEmpty()) {
+                        currentTag.isEmpty()
+                    } else {
+                        currentTag.equals(option.tag, ignoreCase = true) ||
+                                currentTag.startsWith(option.tag.substringBefore('-'), ignoreCase = true)
+                    }
+                    val label = if (option.tag.isEmpty()) systemDefaultText else option.nativeLabel
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.RadioButton,
+                                onClick = { onSelect(option.tag) }
+                            )
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        RadioButton(selected = isSelected, onClick = null)
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.close))
+            }
+        }
+    )
+}
+
+@Composable
+fun OtaUpdateDialog(
+    release: OtaReleaseInfo,
+    shizukuReady: Boolean,
+    isUpdating: Boolean,
+    progressText: String,
+    progressValue: Float?,
+    onDismiss: () -> Unit,
+    onStartUpdate: () -> Unit
+) {
+    val context = LocalContext.current
+    val currentVersion = remember {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
+        }.getOrDefault("1.0.0")
+    }
+    val canDirectInstall = shizukuReady && !release.apkDownloadUrl.isNullOrBlank()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(AppIcons.SystemUpdate, contentDescription = null) },
+        title = { Text(stringResource(R.string.ota_available_title)) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = stringResource(R.string.ota_version_diff, currentVersion, release.versionName),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+
+                Text(
+                    text = release.changelog.ifBlank { stringResource(R.string.ota_no_changelog) },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (isUpdating || progressText.isNotBlank()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = progressText,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        if (isUpdating) {
+                            if (progressValue == null) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            } else {
+                                LinearProgressIndicator(
+                                    progress = { progressValue },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onStartUpdate,
+                enabled = !isUpdating
+            ) {
+                Text(
+                    text = if (canDirectInstall)
+                        stringResource(R.string.ota_update_now)
+                    else
+                        stringResource(R.string.ota_open_github)
+                )
+            }
+        },
+        dismissButton = {
+            if (!isUpdating) {
+                TextButton(onClick = onDismiss) {
+                    Text(stringResource(R.string.ota_later))
+                }
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1204,7 +1686,7 @@ fun PackagePreviewBottomSheet(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Rounded.Android,
+                                imageVector = AppIcons.Android,
                                 contentDescription = null,
                                 modifier = Modifier.size(36.dp),
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer
@@ -1303,7 +1785,7 @@ fun PackagePreviewBottomSheet(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.FolderZip,
+                            imageVector = AppIcons.FolderZip,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onTertiaryContainer
                         )
@@ -1360,7 +1842,7 @@ fun PackagePreviewBottomSheet(
                         .weight(1f)
                         .height(50.dp)
                 ) {
-                    Icon(Icons.Rounded.DownloadDone, contentDescription = null)
+                    Icon(AppIcons.DownloadDone, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.install_btn))
                 }
@@ -1408,7 +1890,7 @@ fun HistoryItemRow(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = Icons.Rounded.Android,
+                        imageVector = AppIcons.Android,
                         contentDescription = null,
                         modifier = Modifier.size(24.dp)
                     )
@@ -1435,13 +1917,13 @@ fun HistoryItemRow(
 
         IconButton(onClick = onOpen, enabled = appIcon != null) {
             Icon(
-                imageVector = Icons.Rounded.OpenInNew,
+                imageVector = AppIcons.OpenInNew,
                 contentDescription = stringResource(R.string.open_app)
             )
         }
         IconButton(onClick = onUninstall, enabled = appIcon != null) {
             Icon(
-                imageVector = Icons.Rounded.DeleteOutline,
+                imageVector = AppIcons.DeleteOutline,
                 contentDescription = stringResource(R.string.history_uninstall)
             )
         }
@@ -1449,13 +1931,20 @@ fun HistoryItemRow(
 }
 
 @Composable
-fun CreditsDialog(onDismiss: () -> Unit) {
+fun CreditsDialog(
+    onCheckOta: suspend () -> Result<OtaReleaseInfo?>,
+    onUpdateFound: (OtaReleaseInfo) -> Unit,
+    onDismiss: () -> Unit
+) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val versionName = remember {
         runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0"
-        }.getOrDefault("1.0")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
+        }.getOrDefault("1.0.0")
     }
+    var isCheckingOta by remember { mutableStateOf(false) }
+    var otaStatusMessage by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1501,6 +1990,48 @@ fun CreditsDialog(onDismiss: () -> Unit) {
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                OutlinedButton(
+                    onClick = {
+                        if (isCheckingOta) return@OutlinedButton
+                        isCheckingOta = true
+                        otaStatusMessage = context.getString(R.string.ota_checking)
+                        scope.launch {
+                            val res = onCheckOta()
+                            isCheckingOta = false
+                            res.onSuccess { release ->
+                                if (release != null) {
+                                    onUpdateFound(release)
+                                } else {
+                                    otaStatusMessage = context.getString(R.string.ota_up_to_date, versionName)
+                                }
+                            }.onFailure { err ->
+                                otaStatusMessage = context.getString(R.string.ota_check_failed, err.message ?: "")
+                            }
+                        }
+                    },
+                    enabled = !isCheckingOta,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = AppIcons.SystemUpdate,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.ota_check_btn))
+                }
+
+                otaStatusMessage?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1548,6 +2079,107 @@ fun CreditsDialog(onDismiss: () -> Unit) {
             }
         }
     )
+}
+
+private object AppIcons {
+    val Language: ImageVector by lazy {
+        buildVector(
+            "Language",
+            "M11.99,2C6.47,2 2,6.48 2,12s4.47,10 9.99,10C17.52,22 22,17.52 22,12S17.52,2 11.99,2zM18.92,8h-2.95c-0.32,-1.25 -0.78,-2.45 -1.38,-3.56 1.84,0.63 3.37,1.91 4.33,3.56zM12,4.04c0.83,1.2 1.48,2.53 1.91,3.96h-3.82c0.43,-1.43 1.08,-2.76 1.91,-3.96zM4.26,14C4.1,13.36 4,12.69 4,12s0.1,-1.36 0.26,-2h3.38c-0.08,0.66 -0.14,1.32 -0.14,2 0,0.68 0.06,1.34 0.14,2L4.26,14zM5.08,16h2.95c0.32,1.25 0.78,2.45 1.38,3.56 -1.84,-0.63 -3.37,-1.9 -4.33,-3.56zM8.03,8L5.08,8c0.96,-1.66 2.49,-2.93 4.33,-3.56C8.81,5.55 8.35,6.75 8.03,8zM12,19.96c-0.83,-1.2 -1.48,-2.53 -1.91,-3.96h3.82c-0.43,1.43 -1.08,2.76 -1.91,3.96zM14.34,14L9.66,14c-0.09,-0.66 -0.16,-1.32 -0.16,-2 0,-0.68 0.07,-1.35 0.16,-2h4.68c0.09,0.65 0.16,1.32 0.16,2 0,0.68 -0.07,1.34 -0.16,2zM14.59,19.56c0.6,-1.11 1.06,-2.31 1.38,-3.56h2.95c-0.96,1.65 -2.49,2.93 -4.33,3.56zM16.36,14c0.08,-0.66 0.14,-1.32 0.14,-2 0,-0.68 -0.06,-1.34 -0.14,-2h3.38c0.16,0.64 0.26,1.31 0.26,2s-0.1,1.36 -0.26,2h-3.38z"
+        )
+    }
+    val SystemUpdate: ImageVector by lazy {
+        buildVector(
+            "SystemUpdate",
+            "M17,1.01L7,1c-1.1,0 -2,0.9 -2,2v18c0,1.1 0.9,2 2,2h10c1.1,0 2,-0.9 2,-2V3c0,-1.1 -0.9,-1.99 -2,-1.99zM17,19H7V5h10v14zM16,13h-3V8h-2v5H8l4,4 4,-4z"
+        )
+    }
+    val Info: ImageVector by lazy {
+        buildVector(
+            "Info",
+            "M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-6h2v6zM13,9h-2L11,7h2v2z"
+        )
+    }
+    val Verified: ImageVector by lazy {
+        buildVector(
+            "Verified",
+            "M12,1L3,5v6c0,5.55 3.84,10.74 9,12 5.16,-1.26 9,-6.45 9,-12L21,5l-9,-4zM10,17l-4,-4 1.41,-1.41L10,14.17l6.59,-6.59L18,9l-8,8z"
+        )
+    }
+    val Warning: ImageVector by lazy {
+        buildVector(
+            "Warning",
+            "M1,21h22L12,2 1,21zM13,18h-2v-2h2v2zM13,14h-2v-4h2v4z"
+        )
+    }
+    val InstallMobile: ImageVector by lazy {
+        buildVector(
+            "InstallMobile",
+            "M17,18H7V6h7V1H7C5.9,1 5,1.9 5,3v18c0,1.1 0.9,2 2,2h10c1.1,0 2,-0.9 2,-2v-5h-2V18zM18,14l5,-5 -1.41,-1.41L19,10.17V3h-2v7.17l-2.59,-2.58L13,9L18,14z"
+        )
+    }
+    val FolderOpen: ImageVector by lazy {
+        buildVector(
+            "FolderOpen",
+            "M20,6h-8l-2,-2H4C2.9,4 2.01,4.9 2.01,6L2,18c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V8C22,6.9 21.1,6 20,6zM20,18H4V8h16V18z"
+        )
+    }
+    val Refresh: ImageVector by lazy {
+        buildVector(
+            "Refresh",
+            "M17.65,6.35C16.2,4.9 14.21,4 12,4c-4.42,0 -7.99,3.58 -7.99,8s3.57,8 7.99,8c3.73,0 6.84,-2.55 7.73,-6h-2.08c-0.82,2.33 -3.04,4 -5.65,4 -3.31,0 -6,-2.69 -6,-6s2.69,-6 6,-6c1.66,0 3.14,0.69 4.22,1.78L13,11h7V4L17.65,6.35z"
+        )
+    }
+    val CheckCircle: ImageVector by lazy {
+        buildVector(
+            "CheckCircle",
+            "M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM10,17l-5,-5 1.41,-1.41L10,14.17l7.59,-7.59L19,8l-9,9z"
+        )
+    }
+    val Android: ImageVector by lazy {
+        buildVector(
+            "Android",
+            "M17.6,9.48l1.84,-3.18c0.16,-0.31 0.04,-0.69 -0.26,-0.85 -0.29,-0.15 -0.65,-0.06 -0.83,0.22l-1.88,3.24c-2.86,-1.21 -6.08,-1.21 -8.94,0L5.65,5.67c-0.19,-0.28 -0.54,-0.37 -0.83,-0.22 -0.3,0.16 -0.42,0.54 -0.26,0.85l1.84,3.18C4.8,10.85 3.5,12.62 3.5,14.5h17C20.5,12.62 19.2,10.85 17.6,9.48zM8.5,12.75c-0.41,0 -0.75,-0.34 -0.75,-0.75s0.34,-0.75 0.75,-0.75 0.75,0.34 0.75,0.75S8.91,12.75 8.5,12.75zM15.5,12.75c-0.41,0 -0.75,-0.34 -0.75,-0.75s0.34,-0.75 0.75,-0.75 0.75,0.34 0.75,0.75S15.91,12.75 15.5,12.75z"
+        )
+    }
+    val FolderZip: ImageVector by lazy {
+        buildVector(
+            "FolderZip",
+            "M20,6h-8l-2,-2H4C2.9,4 2.01,4.9 2.01,6L2,18c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V8C22,6.9 21.1,6 20,6zM18,12h-2v2h2v2h-2v2h-2v-2h2v-2h-2v-2h2v-2h-2V8h2v2h2V12z"
+        )
+    }
+    val DownloadDone: ImageVector by lazy {
+        buildVector(
+            "DownloadDone",
+            "M5,18h14v2H5V18zM9.6,15.3L5,10.7l2,-1.9 2.6,2.6L17,4l2,2L9.6,15.3z"
+        )
+    }
+    val OpenInNew: ImageVector by lazy {
+        buildVector(
+            "OpenInNew",
+            "M19,19H5V5h7V3H5C3.89,3 3,3.9 3,5v14c0,1.1 0.89,2 2,2h14c1.1,0 2,-0.9 2,-2v-7h-2V19zM14,3v2h3.59l-9.83,9.83 1.41,1.41L19,6.41V10h2V3H14z"
+        )
+    }
+    val DeleteOutline: ImageVector by lazy {
+        buildVector(
+            "DeleteOutline",
+            "M6,19c0,1.1 0.9,2 2,2h8c1.1,0 2,-0.9 2,-2V7H6V19zM8,9h8v10H8V9zM15.5,4l-1,-1h-5l-1,1H5v2h14V4H15.5z"
+        )
+    }
+
+    private fun buildVector(name: String, pathData: String): ImageVector {
+        val nodes = PathParser().parsePathString(pathData).toNodes()
+        return ImageVector.Builder(
+            name = name,
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).addPath(
+            pathData = nodes,
+            fill = SolidColor(Color.Black)
+        ).build()
+    }
 }
 
 private val GitHubIcon: ImageVector by lazy {
